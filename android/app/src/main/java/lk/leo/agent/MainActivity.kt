@@ -71,6 +71,7 @@ class MainActivity : Activity() {
 
     private val assetLoader by lazy {
         WebViewAssetLoader.Builder()
+            .setDomain(ASSET_HOST) // MUST match the host used in connect(); the library default is appassets.androidplatform.net
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
     }
@@ -209,8 +210,15 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- web client
     private inner class LeoClient : WebViewClient() {
         // Standalone mode: the bundled UI is served from the APK's assets over https://appassets.androidx.com
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-            assetLoader.shouldInterceptRequest(request.url)
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val resp = assetLoader.shouldInterceptRequest(request.url)
+            if (resp == null && request.url.host == ASSET_HOST) {
+                // Our own host must never go to the network: answer with a clear 404 instead.
+                return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(),
+                    java.io.ByteArrayInputStream("LEO asset not found: ${request.url.path}".toByteArray()))
+            }
+            return resp
+        }
 
         // Links to other sites (e.g. "Get Gemini API key") open in the browser, not inside LEO.
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
