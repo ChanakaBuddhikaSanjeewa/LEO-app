@@ -784,7 +784,7 @@ function populateSettingsForm() {
   el("cfgApiKey").value = "";
   el("apiKeyHint").textContent = c.has_api_key
     ? `(Saved: ${c.api_key_masked} — leave blank to keep)`
-    : "(Required — paste your Google AI Studio key)";
+    : "(Required — Gemini AIza... or Groq gsk_... key)";
   el("cfgVoiceEnabled").checked = Boolean(c.voice_enabled);
   el("cfgAlwaysOnTop").checked = Boolean(c.always_on_top);
   el("cfgStartWithWindows").checked = Boolean(c.start_with_windows);

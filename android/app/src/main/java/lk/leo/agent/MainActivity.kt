@@ -38,7 +38,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.google.zxing.integration.android.IntentIntegrator
@@ -69,11 +68,34 @@ class MainActivity : Activity() {
     private var ttsReady = false
     private var ttsWaiting: (() -> Unit)? = null
 
-    private val assetLoader by lazy {
-        WebViewAssetLoader.Builder()
-            .setDomain(ASSET_HOST) // MUST match the host used in connect(); the library default is appassets.androidplatform.net
-            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
+    private var triedFileFallback = false
+
+    /** Serves the bundled UI for https://appassets.androidx.com/... straight from the APK's assets. */
+    private fun serveAsset(uri: Uri): WebResourceResponse? {
+        if (uri.host != ASSET_HOST) return null
+        var p = (uri.path ?: "").trimStart('/')
+        if (p.isEmpty()) p = "index.html"
+        val ext = p.substringAfterLast('.', "").lowercase()
+        val mime = when (ext) {
+            "html" -> "text/html"
+            "js" -> "text/javascript"
+            "css" -> "text/css"
+            "json", "webmanifest" -> "application/json"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "svg" -> "image/svg+xml"
+            "ico" -> "image/x-icon"
+            "mp4" -> "video/mp4"
+            else -> "application/octet-stream"
+        }
+        val textual = mime.startsWith("text/") || mime == "application/json"
+        val headers = mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-cache")
+        return try {
+            WebResourceResponse(mime, if (textual) "utf-8" else null, 200, "OK", headers, assets.open(p))
+        } catch (e: Exception) {
+            android.util.Log.e("LEO", "asset not found: $p", e)
+            WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, java.io.ByteArrayInputStream("not found: $p".toByteArray()))
+        }
     }
 
     private val prefs by lazy { getSharedPreferences("leo", Context.MODE_PRIVATE) }
@@ -210,20 +232,13 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- web client
     private inner class LeoClient : WebViewClient() {
         // Standalone mode: the bundled UI is served from the APK's assets over https://appassets.androidx.com
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-            val resp = assetLoader.shouldInterceptRequest(request.url)
-            if (resp == null && request.url.host == ASSET_HOST) {
-                // Our own host must never go to the network: answer with a clear 404 instead.
-                return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(),
-                    java.io.ByteArrayInputStream("LEO asset not found: ${request.url.path}".toByteArray()))
-            }
-            return resp
-        }
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            serveAsset(request.url)
 
         // Links to other sites (e.g. "Get Gemini API key") open in the browser, not inside LEO.
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val host = request.url.host
-            val own = host == ASSET_HOST || (savedUrl.isNotBlank() && host == Uri.parse(savedUrl).host)
+            val own = host == ASSET_HOST || request.url.scheme == "file" || (savedUrl.isNotBlank() && host == Uri.parse(savedUrl).host)
             if (own) return false
             openExternal(request.url.toString())
             return true
@@ -236,15 +251,19 @@ class MainActivity : Activity() {
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            if (request.isForMainFrame && mode == "pc") {
+            if (!request.isForMainFrame) return
+            if (mode == "pc") {
                 showSetup("Can't reach LEO. Is LEO running on the PC, with Phone Access on, and the phone on the same Wi-Fi? Or switch to on-phone LEO.")
+            } else if (!triedFileFallback && request.url.host == ASSET_HOST) {
+                triedFileFallback = true // last resort: load the bundled page straight from the APK
+                ui.post { webView.loadUrl("file:///android_asset/index.html") }
+            } else {
+                showSetup("Could not open LEO's built-in screen: ${error.description} (${request.url})")
             }
         }
 
         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                view.evaluateJavascript(SPEECH_POLYFILL, null)
-            }
+            view.evaluateJavascript(SPEECH_POLYFILL, null) // idempotent; also covers file:// pages
         }
 
         override fun onPageFinished(view: WebView, url: String?) {

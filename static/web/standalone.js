@@ -1,8 +1,10 @@
-/* LEO on-device brain (Gemini + Groq Edition).
+/* LEO on-device brain.
  *
  * Lets the LEO web UI run WITHOUT the PC: the same /api/* calls that app.js makes are answered
- * here in the browser/app. Supports both Google Gemini (AIza...) and Groq (gsk_...) API keys.
- * Memories / reminders / chat history live in this device's storage, and speech uses the phone's own TTS.
+ * here in the browser/app. Gemini is called directly from the device, memories / reminders / chat
+ * history live in this device's storage, and speech uses the phone's own text-to-speech.
+ *
+ * If a real LEO PC server answers /api/state (JSON), nothing here is used (PC mode).
  */
 (function () {
   "use strict";
@@ -13,15 +15,12 @@
   if (FORCE_LOCAL) window.LEO_FORCE_LOCAL = true;
 
   const GEMINI = "https://generativelanguage.googleapis.com/v1beta";
-  const GROQ = "https://api.groq.com/openai/v1/chat/completions";
   const DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
     "gemini-3.5-pro",
     "gemini-3-flash-preview",
     "gemini-3-pro-preview",
-    "llama-3.1-8b-instant",
-    "llama-3.3-70b-versatile",
   ];
   const SINHALA_RE = /[\u0D80-\u0DFF]/;
   const native = () => (window.LeoNative && typeof window.LeoNative.mode === "function" ? window.LeoNative : null);
@@ -86,12 +85,16 @@
   let db = Object.assign({ memories: [], chat: [], reminders: [], nextId: 1 }, lsGet(DB_KEY) || {});
   const saveCfg = () => lsSet(CFG_KEY, cfg);
   const saveDb = () => lsSet(DB_KEY, db);
-  const newId = () => db.nextId++;
+  const newId = () => {
+    const id = db.nextId++;
+    return id;
+  };
 
   function safeConfig() {
     const key = cfg.gemini_api_key.trim();
     return Object.assign({}, cfg, {
-      gemini_api_key: undefined,
+      gemini_api_key: undefined, // never sent back to the page; has_api_key / api_key_masked are used instead
+      provider: key ? providerOf(key) : "",
       has_api_key: Boolean(key),
       api_key_masked: key.length >= 4 ? `••••${key.slice(-4)}` : "",
       sinhala_voice: "si-LK-ThiliniNeural",
@@ -188,7 +191,7 @@
   };
 
   // -------------------------------------------------------------------
-  // Reminders
+  // Reminders (checked every 10 s while LEO is open + native alarms in the Android app)
   // -------------------------------------------------------------------
   const listeners = new Set();
   const emit = (msg) => listeners.forEach((fn) => { try { fn(msg); } catch (_) {} });
@@ -259,6 +262,7 @@
       }
       return out;
     },
+    // Hand the pending list to the Android app so it can ring even when LEO is closed.
     sync() {
       const n = native();
       if (!n || typeof n.syncReminders !== "function") return;
@@ -273,7 +277,7 @@
     async tick() {
       const due = Reminders.popDue();
       for (const r of due) {
-        const missed = r.late_ms > 120000;
+        const missed = r.late_ms > 120000; // Android already notified, or the phone was off
         const honorific = cfg.honorific || "Sir";
         let msg =
           cfg.preferred_language !== "en"
@@ -296,7 +300,7 @@
   });
 
   // -------------------------------------------------------------------
-  // Notifications
+  // Notifications (PWA) – the Android app has its own native ones
   // -------------------------------------------------------------------
   const Notify = {
     wantPermission: false,
@@ -329,7 +333,7 @@
   };
 
   // -------------------------------------------------------------------
-  // Voice output (TTS)
+  // Voice output: Android TextToSpeech (app) or speechSynthesis (browser/PWA)
   // -------------------------------------------------------------------
   function cleanForSpeech(text) {
     let t = String(text || "")
@@ -399,13 +403,16 @@
           u.lang = lang;
           if (voice) u.voice = voice;
           u.pitch = 1.05;
-          if (i === chunks.length - 1) u.onend = () => TTS._finish(true);
+          if (i === chunks.length - 1) {
+            u.onend = () => TTS._finish(true);
+          }
           u.onerror = () => { if (i === chunks.length - 1 || TTS.stopped) TTS._finish(false); };
           speechSynthesis.speak(u);
         });
       });
     },
   };
+  // Called by the Android app when its TextToSpeech finishes / fails / lacks the language.
   window.__leoTTS = {
     done: (ok) => TTS._finish(Boolean(ok)),
     unsupported: (lang) => {
@@ -415,7 +422,7 @@
   };
 
   // -------------------------------------------------------------------
-  // Tools
+  // Gemini agent (port of leo_core/agent.py for the phone)
   // -------------------------------------------------------------------
   const S = (type, description, extra) => Object.assign({ type, description }, extra || {});
   const obj = (properties, required) => ({ type: "OBJECT", properties, required: required || [] });
@@ -449,7 +456,7 @@
     },
     {
       name: "schedule_reminder",
-      description: "Schedule a reminder at an exact local ISO datetime (e.g. 2026-12-16T17:30:00). Supports one-time, daily, or weekly recurrence.",
+      description: "Schedule a reminder at an exact local ISO datetime (e.g. 2026-12-16T17:30:00). Supports one-time, daily, or weekly recurrence. Rings on the phone.",
       parameters: obj(
         {
           title: S("STRING", "Short reminder message."),
@@ -477,7 +484,7 @@
     },
     {
       name: "play_youtube",
-      description: "Open YouTube search results for a song or video on this phone.",
+      description: "Open YouTube search results for a song or video on this phone (opens the YouTube app if installed).",
       parameters: obj({ query: S("STRING", "Song, artist, or video search query.") }, ["query"]),
     },
   ];
@@ -512,7 +519,7 @@
       openExternal("https://www.youtube.com/results?search_query=" + encodeURIComponent(String(a.query || ""))),
   };
 
-  function systemInstruction(coding) {
+  function systemInstruction(coding, provider) {
     const user = cfg.user_name || "Sir";
     const langRule =
       {
@@ -538,6 +545,15 @@ LANGUAGE & VOICE STYLE:
 - ${langRule}
 - Keep conversational replies concise and natural when read aloud; put code inside markdown code blocks.
 
+YOUR SUPERPOWERS & RULES:
+1. **Knowledge & help**: answer questions, explain, translate, plan, write, and help with code as an expert senior developer. ${provider === "groq" ? "You have no internet search in this mode: for very recent events say you may not know." : "Use Google Search for anything current (news, prices, weather, scores, recent facts) when that tool is available."}
+2. **Phone actions**: open websites (open_url), search/play YouTube (play_youtube), check the phone (get_device_status).
+3. **Long-term memory & reminders**:
+   - Whenever ${user} shares personal details, preferences, goals, birthdays, projects, habits, or says "remember this" / "mathaka thiyaaganna", IMMEDIATELY call remember_fact.
+   - When asked about past facts, check recall_memories if it is not already in the memory list below.
+   - When asked to remind them ("mata mathak karanna..."), convert relative times (like "in 15 minutes", "tomorrow 8am", "hawasa 5ta") into an exact local ISO datetime (YYYY-MM-DDTHH:MM:SS) using the current time ${nowText()}, then call schedule_reminder.
+4. **Honesty about limits**: you are not connected to the Windows PC right now, so you cannot control the PC, its files or its apps. If asked, say that works only when the phone app is linked to the PC (PC mode). Never pretend an action succeeded if a tool failed.
+
 SAVED LONG-TERM MEMORIES ABOUT ${user.toUpperCase()}:
 ${Memory.coreContext(25)}
 
@@ -545,42 +561,89 @@ ACTIVE REMINDERS:
 ${reminders}${codingNote}`;
   }
 
-  // -------------------------------------------------------------------
-  // API Helpers (Gemini + Groq)
-  // -------------------------------------------------------------------
-  class GeminiError extends Error {
-    constructor(message, status) {
+  // ---------------------------------------------------------------
+  // Providers: Google Gemini (AIza...) and Groq (gsk_...)
+  // ---------------------------------------------------------------
+  const GROQ = "https://api.groq.com/openai/v1";
+  const GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
+  const GROQ_CODING_MODEL = "llama-3.3-70b-versatile";
+  const GROQ_DEFAULT_MODELS = [GROQ_CHAT_MODEL, GROQ_CODING_MODEL];
+  const PROVIDER_NAME = { gemini: "Gemini", groq: "Groq" };
+
+  // The key decides the provider. A gsk_ key is NEVER sent to Google, an AIza key is never sent to Groq.
+  const providerOf = (key) => (String(key || "").trim().startsWith("gsk_") ? "groq" : "gemini");
+
+  class ApiError extends Error {
+    constructor(message, status, provider) {
       super(message);
       this.status = status;
+      this.provider = provider;
     }
   }
 
-  async function geminiPost(path, body, key, method = "POST") {
+  async function httpJson(provider, url, headers, body, method) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 90000);
     let resp;
     try {
-      resp = await realFetch(GEMINI + path, {
+      resp = await realFetch(url, {
         method,
-        headers: Object.assign({ "x-goog-api-key": key }, method === "POST" ? { "Content-Type": "application/json" } : {}),
-        body: method === "POST" ? JSON.stringify(body) : undefined,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
         signal: ctl.signal,
       });
     } catch (e) {
-      throw new GeminiError(e.name === "AbortError" ? "timeout" : "network", 0);
+      throw new ApiError(e.name === "AbortError" ? "Request timed out after 90 s" : `Network error: ${e.message || e}`, 0, provider);
     } finally {
       clearTimeout(timer);
     }
     const raw = await resp.text();
     let data = null;
     try { data = JSON.parse(raw); } catch (_) {}
-    if (!resp.ok) throw new GeminiError((data && data.error && data.error.message) || raw.slice(0, 300), resp.status);
+    if (!resp.ok) {
+      let m = data && data.error ? data.error.message || data.error : "";
+      if (!m) m = raw.slice(0, 500) || resp.statusText || "(empty response)";
+      const err = new ApiError(typeof m === "string" ? m : JSON.stringify(m), resp.status, provider);
+      err.raw = raw.slice(0, 1500);
+      console.error(`[LEO] ${provider} HTTP ${resp.status}:`, raw.slice(0, 1500));
+      throw err;
+    }
     return data;
+  }
+
+  function geminiPost(path, body, key, method = "POST") {
+    if (providerOf(key) === "groq") throw new ApiError("Refusing to send a Groq (gsk_) key to the Gemini API.", 0, "gemini");
+    const headers = { "x-goog-api-key": key };
+    if (method === "POST") headers["Content-Type"] = "application/json";
+    return httpJson("gemini", GEMINI + path, headers, method === "POST" ? body : null, method);
+  }
+
+  function groqPost(path, body, key, method = "POST") {
+    if (providerOf(key) !== "groq") throw new ApiError("Refusing to send a non-Groq key to the Groq API.", 0, "groq");
+    const headers = { Authorization: `Bearer ${key}` };
+    if (method === "POST") headers["Content-Type"] = "application/json";
+    return httpJson("groq", GROQ + path, headers, method === "POST" ? body : null, method);
+  }
+
+  async function listGroqModels(key) {
+    try {
+      const d = await groqPost("/models", null, key, "GET");
+      const ids = (d.data || [])
+        .filter((m) => m.active !== false)
+        .map((m) => m.id)
+        .filter((id) => !/whisper|guard|tts|playai|orpheus|embed/i.test(id));
+      if (ids.length) {
+        const ordered = GROQ_DEFAULT_MODELS.filter((m) => ids.includes(m));
+        ids.sort().forEach((m) => { if (!ordered.includes(m)) ordered.push(m); });
+        return ordered;
+      }
+    } catch (_) {}
+    return GROQ_DEFAULT_MODELS.slice();
   }
 
   async function listModels(key) {
     if (!key) return DEFAULT_MODELS.slice();
-    if (key.startsWith("gsk_")) return ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"];
+    if (providerOf(key) === "groq") return listGroqModels(key);
     try {
       const found = [];
       let token = "";
@@ -610,24 +673,31 @@ ${reminders}${codingNote}`;
   const searchComboOk = () => { try { return localStorage.getItem(SEARCH_FLAG) !== "off"; } catch (_) { return true; } };
   const disableSearchCombo = () => { try { localStorage.setItem(SEARCH_FLAG, "off"); } catch (_) {} };
 
+  // Shows the exact HTTP status and provider message (no masking, never re-opens the key popup).
   function friendlyError(e) {
-    const msg = String(e && e.message || e);
-    if (e && e.status === 0) {
-      return msg === "timeout"
-        ? "Server එකට ගොඩක් වෙලා ගියා. Internet එක check කරලා ආයෙ try කරන්න Sir."
-        : "Internet connection එකක් නෑ වගේ Sir. Wi-Fi / Data check කරලා ආයෙ try කරන්න.";
+    const where = PROVIDER_NAME[e && e.provider] || "API";
+    const status = e && e.status ? e.status : "network";
+    const msg = String((e && e.message) || e);
+    return `API Error (${status}): ${msg}\n[${where}${e && e.model ? ", model " + e.model : ""}]`;
+  }
+
+  // When the saved model names belong to the other provider, switch to this provider's defaults.
+  function normalizeModels() {
+    const key = cfg.gemini_api_key.trim();
+    if (!key) return;
+    const groq = providerOf(key) === "groq";
+    const isGemini = (m) => /^gemini-/i.test(m || "");
+    if (groq) {
+      if (!cfg.model_name || isGemini(cfg.model_name)) cfg.model_name = GROQ_CHAT_MODEL;
+      if (!cfg.coding_model_name || isGemini(cfg.coding_model_name)) cfg.coding_model_name = GROQ_CODING_MODEL;
+    } else {
+      if (!isGemini(cfg.model_name)) cfg.model_name = DEFAULT_CFG.model_name;
+      if (!isGemini(cfg.coding_model_name)) cfg.coding_model_name = DEFAULT_CFG.coding_model_name;
     }
-    if (e && (e.status === 401 || e.status === 403 || (e.status === 400 && /api key/i.test(msg)))) {
-      return { needsKey: true, text: `API Key එක වැරදියි වගේ Sir (${e.status}). Settings වල නිවැරදි key එක paste කරන්න.` };
-    }
-    if (e && e.status === 429) {
-      return `Rate limit එක පිරිලා Sir (429): ${msg}`;
-    }
-    return `API Error (${e ? e.status : "?"}): ${msg}`;
   }
 
   function buildContents(userText) {
-    const hist = Chat.recent(19).slice(0, -1);
+    const hist = Chat.recent(19).slice(0, -1); // current message was just added
     const contents = [];
     for (const m of hist) {
       const role = m.role === "user" ? "user" : "model";
@@ -642,84 +712,25 @@ ${reminders}${codingNote}`;
     return contents;
   }
 
-  async function groqChat(userText, key, coding) {
-    const model = coding ? "llama-3.3-70b-versatile" : "llama-3.1-8b-instant";
-    Chat.add("user", userText);
-
-    const recent = Chat.recent(14).slice(0, -1).map((m) => ({
-      role: m.role === "user" ? "user" : "assistant",
-      content: m.content,
-    }));
-
-    const messages = [
-      { role: "system", content: systemInstruction(coding) },
-      ...recent,
-      { role: "user", content: userText },
-    ];
-
-    emit({ type: "state", state: "thinking", detail: `Using Groq (${model})...` });
-
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 90000);
-    let resp;
+  async function execTool(name, args, tools_used) {
+    emit({ type: "tool", name, args });
+    let result;
     try {
-      resp = await realFetch(GROQ, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          temperature: coding ? 0.4 : 0.7,
-          max_tokens: 1024,
-        }),
-        signal: ctl.signal,
-      });
-    } catch (e) {
-      throw new GeminiError(e.name === "AbortError" ? "timeout" : "network", 0);
-    } finally {
-      clearTimeout(timer);
+      const fn = TOOL_IMPL[name];
+      result = fn ? await fn(args) : { ok: false, error: `Unknown tool '${name}'.` };
+    } catch (err) {
+      result = { ok: false, error: String((err && err.message) || err) };
     }
-
-    const raw = await resp.text();
-    let data = null;
-    try { data = JSON.parse(raw); } catch (_) {}
-    if (!resp.ok) {
-      throw new GeminiError((data && data.error && data.error.message) || raw.slice(0, 300), resp.status);
-    }
-
-    const finalText = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || "හරි Sir, මම වැඩේ complete කළා.";
-    Chat.add("assistant", finalText, []);
-    return { ok: true, reply: finalText, tools_used: [], model };
+    if (result && typeof result === "object" && !Array.isArray(result) && result.ok === undefined && result.status === undefined) result.ok = true;
+    tools_used.push({ name, args, result });
+    emit({ type: "tool_result", name, result });
+    return result;
   }
 
-  async function agentChat(userText, coding) {
-    const key = cfg.gemini_api_key.trim();
-    if (!key) {
-      return {
-        ok: false,
-        needs_api_key: true,
-        reply: "මට වැඩ කරන්න API Key එකක් ඕනෙ Sir! Settings icon එක click කරලා Groq (gsk_...) හෝ Gemini (AIza...) API Key එක paste කරන්න.",
-        tools_used: [],
-      };
-    }
-
-    // Use Groq automatically if the key starts with gsk_
-    if (key.startsWith("gsk_")) {
-      try {
-        return await groqChat(userText, key, coding);
-      } catch (e) {
-        const fe = friendlyError(e);
-        const text = typeof fe === "string" ? fe : fe.text;
-        return { ok: false, needs_api_key: typeof fe !== "string", reply: text, tools_used: [] };
-      }
-    }
-
-    // Otherwise use Google Gemini
+  // ---- Gemini ----
+  async function runGemini(userText, coding, key) {
     let model = (coding ? cfg.coding_model_name || cfg.model_name : cfg.model_name) || DEFAULT_MODELS[0];
-    Chat.add("user", userText);
+    if (!/^gemini-/i.test(model)) model = DEFAULT_MODELS[0];
     const contents = buildContents(userText);
     const tools_used = [];
     let finalText = "";
@@ -728,20 +739,19 @@ ${reminders}${codingNote}`;
 
     for (let step = 0; step < 8; step++) {
       emit({ type: "state", state: "thinking", detail: `Using ${model}...` });
-      const body = () => ({
-        systemInstruction: { parts: [{ text: systemInstruction(coding) }] },
+      const body = {
+        systemInstruction: { parts: [{ text: systemInstruction(coding, "gemini") }] },
         contents,
-        tools: useSearch
-          ? [{ functionDeclarations: TOOL_DECLS }, { googleSearch: {} }]
-          : [{ functionDeclarations: TOOL_DECLS }],
+        tools: useSearch ? [{ functionDeclarations: TOOL_DECLS }, { googleSearch: {} }] : [{ functionDeclarations: TOOL_DECLS }],
         generationConfig: { temperature: coding ? 0.4 : 0.7 },
-      });
+      };
       let data;
       try {
-        data = await geminiPost(`/models/${model}:generateContent`, body(), key);
+        data = await geminiPost(`/models/${model}:generateContent`, body, key);
       } catch (e) {
+        e.model = model;
         if (e.status === 400 && useSearch && /tool|search|function/i.test(e.message) && !/api key/i.test(e.message)) {
-          useSearch = false;
+          useSearch = false; // this model can't mix Google Search with function calls
           disableSearchCombo();
           step--;
           continue;
@@ -758,9 +768,7 @@ ${reminders}${codingNote}`;
             continue;
           }
         }
-        const fe = friendlyError(e);
-        const text = typeof fe === "string" ? fe : fe.text;
-        return { ok: false, needs_api_key: typeof fe !== "string", reply: text, tools_used };
+        return { ok: false, needs_api_key: false, reply: friendlyError(e), tools_used };
       }
 
       const cand = data.candidates && data.candidates[0];
@@ -769,7 +777,7 @@ ${reminders}${codingNote}`;
         if (why && why !== "STOP") finalText = `Gemini ඒ ඉල්ලීමට පිළිතුරක් දුන්නේ නෑ (${why}). වෙන විදිහකට අහලා බලන්න Sir.`;
         break;
       }
-      contents.push(cand.content);
+      contents.push(cand.content); // keep the whole content (thought signatures etc.)
       const parts = cand.content.parts || [];
       const calls = parts.filter((p) => p.functionCall);
       if (!calls.length) {
@@ -778,153 +786,317 @@ ${reminders}${codingNote}`;
       }
       const responses = [];
       for (const p of calls) {
-        const name = p.functionCall.name;
-        const args = p.functionCall.args || {};
-        emit({ type: "tool", name, args });
-        let result;
-        try {
-          const fn = TOOL_IMPL[name];
-          result = fn ? await fn(args) : { ok: false, error: `Unknown tool '${name}'.` };
-        } catch (err) {
-          result = { ok: false, error: String(err && err.message || err) };
-        }
-        if (result && typeof result === "object" && !Array.isArray(result) && result.ok === undefined && result.status === undefined) result.ok = true;
-        tools_used.push({ name, args, result });
-        emit({ type: "tool_result", name, result });
-        responses.push({ functionResponse: { name, response: { result } } });
+        const result = await execTool(p.functionCall.name, p.functionCall.args || {}, tools_used);
+        responses.push({ functionResponse: { name: p.functionCall.name, response: { result } } });
       }
       contents.push({ role: "user", parts: responses });
     }
-
-    if (!finalText) finalText = "හරි Sir, මම වැඩේ complete කළා.";
-    Chat.add("assistant", finalText, tools_used);
-    quickMemoryCapture(userText, key, model);
     return { ok: true, reply: finalText, tools_used, model };
   }
 
+  // ---- Groq (OpenAI-compatible chat completions) ----
+  const lowerTypes = (o) =>
+    Array.isArray(o)
+      ? o.map(lowerTypes)
+      : o && typeof o === "object"
+      ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, k === "type" && typeof v === "string" ? v.toLowerCase() : lowerTypes(v)]))
+      : o;
+
+  function groqModel(coding) {
+    const want = coding ? cfg.coding_model_name : cfg.model_name;
+    if (want && !/^gemini-/i.test(want)) return want;
+    return coding ? GROQ_CODING_MODEL : GROQ_CHAT_MODEL;
+  }
+
+  async function runGroq(userText, coding, key) {
+    let model = groqModel(coding);
+    const defaultModel = coding ? GROQ_CODING_MODEL : GROQ_CHAT_MODEL;
+    const messages = [{ role: "system", content: systemInstruction(coding, "groq") }];
+    for (const m of Chat.recent(11).slice(0, -1)) {
+      messages.push({ role: m.role === "user" ? "user" : "assistant", content: m.content });
+    }
+    messages.push({ role: "user", content: userText });
+    const tools = TOOL_DECLS.map((d) => ({
+      type: "function",
+      function: { name: d.name, description: d.description, parameters: lowerTypes(d.parameters) },
+    }));
+    const tools_used = [];
+    let finalText = "";
+    let useTools = true;
+    let retriedModel = false;
+
+    for (let step = 0; step < 8; step++) {
+      emit({ type: "state", state: "thinking", detail: `Using ${model} (Groq)...` });
+      const body = { model, messages, temperature: coding ? 0.4 : 0.7, max_tokens: 1500 };
+      if (useTools) {
+        body.tools = tools;
+        body.tool_choice = "auto";
+      }
+      let data;
+      try {
+        data = await groqPost("/chat/completions", body, key);
+      } catch (e) {
+        e.model = model;
+        // Llama sometimes emits a malformed tool call: answer without tools instead of failing.
+        if (e.status === 400 && useTools && /tool_use_failed|failed_generation|tool call/i.test(e.message + (e.raw || ""))) {
+          useTools = false;
+          step--;
+          continue;
+        }
+        if (!retriedModel && model !== defaultModel && /decommission|model_not_found|does not exist|not found/i.test(e.message)) {
+          retriedModel = true;
+          model = defaultModel;
+          step--;
+          continue;
+        }
+        return { ok: false, needs_api_key: false, reply: friendlyError(e), tools_used };
+      }
+      const msg = data.choices && data.choices[0] && data.choices[0].message;
+      if (!msg) break;
+      const calls = msg.tool_calls || [];
+      if (!calls.length) {
+        finalText = (msg.content || "").trim();
+        break;
+      }
+      messages.push({ role: "assistant", content: msg.content || "", tool_calls: calls });
+      for (const c of calls) {
+        const name = (c.function && c.function.name) || "";
+        let args = {};
+        try { args = JSON.parse((c.function && c.function.arguments) || "{}") || {}; } catch (_) {}
+        const result = await execTool(name, args, tools_used);
+        messages.push({ role: "tool", tool_call_id: c.id, content: JSON.stringify(result) });
+      }
+    }
+    return { ok: true, reply: finalText, tools_used, model };
+  }
+
+  async function agentChat(userText, coding) {
+    const key = cfg.gemini_api_key.trim();
+    if (!key) {
+      return {
+        ok: false,
+        needs_api_key: true,
+        reply: "මට වැඩ කරන්න API Key එකක් ඕනෙ Sir! Settings icon එක click කරලා Gemini (AIza...) හෝ Groq (gsk_...) key එකක් paste කරන්න.",
+        tools_used: [],
+      };
+    }
+    Chat.add("user", userText);
+    const out = providerOf(key) === "groq" ? await runGroq(userText, coding, key) : await runGemini(userText, coding, key);
+    if (!out.ok) return out; // exact error text goes to the chat; the key popup is NOT reopened
+    const reply = out.reply || "හරි Sir, මම වැඩේ complete කළා.";
+    Chat.add("assistant", reply, out.tools_used);
+    quickMemoryCapture(userText, key, out.model); // runs in the background
+    return { ok: true, reply, tools_used: out.tools_used, model: out.model };
+  }
+
   async function quickMemoryCapture(userText, key, model) {
-    if (key.startsWith("gsk_")) return;
     const cues = /\b(my name|i am|i'm|i live|i work|i like|i love|i prefer|my birthday|mage nama|mama inne|mama kamathi|remember|mathaka)\b/i;
     if (userText.length < 12 || !cues.test(userText)) return;
+    const prompt =
+      "Extract ONLY genuinely lasting personal facts, preferences, or life/project details from this user message. " +
+      `Return JSON array of strings (max 2 short facts), or [] if nothing permanent.\nUser message: ${userText}`;
     try {
-      const d = await geminiPost(
-        `/models/${model}:generateContent`,
-        {
-          contents: [{ role: "user", parts: [{ text:
-            "Extract ONLY genuinely lasting personal facts, preferences, or life/project details from this user message. " +
-            `Return JSON array of strings (max 2 short facts), or [] if nothing permanent.\nUser message: ${userText}` }] }],
-          generationConfig: { responseMimeType: "application/json", temperature: 0.1 },
-        },
-        key
-      );
-      const txt = d.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
-      const arr = JSON.parse(txt);
-      if (Array.isArray(arr)) {
-        for (const f of arr.slice(0, 2)) if (typeof f === "string" && f.trim()) Memory.remember({ fact: f.trim(), category: "auto", importance: 3 });
+      let facts;
+      if (providerOf(key) === "groq") {
+        const d = await groqPost(
+          "/chat/completions",
+          {
+            model: GROQ_CHAT_MODEL,
+            messages: [{ role: "user", content: prompt.replace("Return JSON array of strings (max 2 short facts), or [] if nothing permanent.", 'Return a JSON object {"facts": [up to 2 short strings]} (empty array if nothing permanent).') }],
+            response_format: { type: "json_object" },
+            temperature: 0.1,
+          },
+          key
+        );
+        facts = (JSON.parse(d.choices[0].message.content) || {}).facts;
+      } else {
+        const d = await geminiPost(
+          `/models/${model}:generateContent`,
+          { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.1 } },
+          key
+        );
+        facts = JSON.parse(d.candidates[0].content.parts.map((p) => p.text || "").join(""));
+      }
+      if (Array.isArray(facts)) {
+        for (const f of facts.slice(0, 2)) {
+          if (typeof f === "string" && f.trim().length > 4) Memory.remember({ fact: f.trim(), category: "auto-profile", importance: 3 });
+        }
+        emit({ type: "memories", memories: Memory.recall({ limit: 50 }) });
       }
     } catch (_) {}
   }
 
   // -------------------------------------------------------------------
-  // API Router (Intercepts /api/* calls when running on-device)
+  // /api/* router (what server.py does on the PC)
   // -------------------------------------------------------------------
-  async function handleLocalApi(url, options) {
-    const u = new URL(url, location.href);
-    const path = u.pathname;
-    const method = (options && options.method || "GET").toUpperCase();
-    let body = {};
-    if (options && options.body) {
-      try { body = typeof options.body === "string" ? JSON.parse(options.body) : options.body; } catch (_) {}
-    }
-
-    if (path === "/api/state" && method === "GET") {
-      return jsonResponse({
-        ok: true,
-        mode: "standalone",
-        config: safeConfig(),
-        memories_count: db.memories.length,
-        reminders_count: Reminders.list(false).length,
-        recent_chat: Chat.recent(40),
-      });
-    }
-
-    if (path === "/api/config" && method === "GET") {
-      return jsonResponse({ ok: true, config: safeConfig() });
-    }
-
-    if (path === "/api/config" && (method === "POST" || method === "PUT")) {
-      if (typeof body.gemini_api_key === "string" && body.gemini_api_key.trim()) {
-        cfg.gemini_api_key = body.gemini_api_key.trim();
+  async function systemInfo() {
+    let bat = "";
+    try {
+      if (navigator.getBattery) {
+        const b = await navigator.getBattery();
+        bat = `BAT ${Math.round(b.level * 100)}%${b.charging ? "⚡" : ""}`;
       }
-      ["user_name", "honorific", "preferred_language", "model_name", "coding_model_name", "voice_enabled", "auto_listen", "wake_word_enabled", "barge_in"].forEach((k) => {
-        if (body[k] !== undefined) cfg[k] = body[k];
-      });
-      saveCfg();
-      return jsonResponse({ ok: true, config: safeConfig() });
-    }
-
-    if (path === "/api/models" && method === "GET") {
-      const models = await listModels(cfg.gemini_api_key.trim());
-      return jsonResponse({ ok: true, models });
-    }
-
-    if (path === "/api/chat" && method === "POST") {
-      const text = String(body.message || body.text || "").trim();
-      const coding = Boolean(body.coding || body.coding_mode);
-      if (!text) return jsonResponse({ ok: false, reply: "Message is empty." }, 400);
-      const res = await agentChat(text, coding);
-      return jsonResponse(res);
-    }
-
-    if (path === "/api/chat/clear" && method === "POST") {
-      Chat.clear();
-      return jsonResponse({ ok: true });
-    }
-
-    if (path === "/api/memories" && method === "GET") {
-      return jsonResponse({ ok: true, memories: Memory.recall({ limit: 50 }) });
-    }
-
-    if (path === "/api/memories" && method === "POST") {
-      return jsonResponse(Memory.remember(body));
-    }
-
-    if (path.startsWith("/api/memories/") && method === "DELETE") {
-      const id = path.split("/").pop();
-      return jsonResponse({ ok: Memory.forget(id) });
-    }
-
-    if (path === "/api/reminders" && method === "GET") {
-      return jsonResponse({ ok: true, reminders: Reminders.list(true) });
-    }
-
-    if (path === "/api/reminders" && method === "POST") {
-      try { return jsonResponse(Reminders.add(body)); } catch (e) { return jsonResponse({ ok: false, error: e.message }, 400); }
-    }
-
-    if (path.startsWith("/api/reminders/") && method === "DELETE") {
-      const id = path.split("/").pop();
-      return jsonResponse({ ok: Reminders.remove(id) });
-    }
-
-    return jsonResponse({ ok: false, error: `Unknown endpoint: ${path}` }, 404);
+    } catch (_) {}
+    return {
+      cpu_label: bat || "PHONE",
+      ram_label: navigator.onLine ? "ONLINE" : "OFFLINE",
+      cpu_percent: 0,
+      ram_percent: 0,
+      time: localIso(new Date()),
+    };
   }
 
-  // Override fetch to intercept /api/* calls in standalone mode
-  window.fetch = function (input, init) {
-    const urlStr = typeof input === "string" ? input : (input && input.url) || "";
-    if (urlStr.startsWith("/api/") || (FORCE_LOCAL && urlStr.includes("/api/"))) {
-      return handleLocalApi(urlStr, init);
+  function greeting() {
+    return cfg.preferred_language === "en"
+      ? `Hi ${cfg.user_name}! I am LEO, online and ready. How can I help you today?`
+      : `හලෝ ${cfg.user_name}! මම LEO. අද මම ඔයාට මොනවද කරන්න ඕනේ?`;
+  }
+
+  async function route(method, sub, body) {
+    const parts = sub.split("/").filter(Boolean);
+    const head = parts[0];
+    const memories = () => Memory.recall({ limit: 50 });
+    const reminders = () => Reminders.list(true);
+
+    if (head === "state") {
+      return {
+        config: safeConfig(),
+        system: await systemInfo(),
+        memories: memories(),
+        reminders: reminders(),
+        history: Chat.recent(30).map((m) => ({ role: m.role, content: m.content })),
+      };
     }
-    return realFetch(input, init);
+    if (head === "models") return { ok: true, models: await listModels(cfg.gemini_api_key.trim()) };
+    if (head === "chat") {
+      const text = String(body.text || "").trim();
+      if (!text) return { ok: false, error: "Empty prompt." };
+      emit({ type: "state", state: "thinking", detail: "LEO is thinking..." });
+      const res = await agentChat(text, Boolean(body.coding_mode));
+      const speak = body.speak !== undefined ? Boolean(body.speak) : cfg.voice_enabled;
+      emit({ type: "state", state: "idle", detail: "Ready" });
+      return Object.assign({}, res, {
+        audio_url: speak && res.reply ? ttsUrl(res.reply) : "",
+        memories: memories(),
+        reminders: reminders(),
+      });
+    }
+    if (head === "greeting") {
+      const g = greeting();
+      return { ok: true, greeting: g, audio_url: cfg.voice_enabled ? ttsUrl(g) : "" };
+    }
+    if (head === "voice-listen") {
+      return { ok: false, error: "Voice input needs the phone's speech recognizer. Use the app (or Chrome) and allow the microphone." };
+    }
+    if (head === "memories") {
+      if (method === "POST") {
+        const res = Memory.remember(body);
+        return { ok: true, result: res, memories: memories() };
+      }
+      if (method === "DELETE") return { ok: Memory.forget(parts[1]), memories: memories() };
+    }
+    if (head === "reminders") {
+      if (method === "POST") {
+        try {
+          const res = Reminders.add(body);
+          return { ok: true, result: res, reminders: reminders() };
+        } catch (e) {
+          return { ok: false, error: e.message, _status: 400 };
+        }
+      }
+      if (method === "PATCH") return { ok: Reminders.setStatus(parts[1], String(body.status || "completed")), reminders: reminders() };
+      if (method === "DELETE") return { ok: Reminders.remove(parts[1]), reminders: reminders() };
+    }
+    if (head === "settings") {
+      for (const f of ["user_name", "honorific", "preferred_language", "model_name", "coding_model_name"]) {
+        if (typeof body[f] === "string") cfg[f] = body[f].trim();
+      }
+      for (const f of ["voice_enabled", "auto_listen", "wake_word_enabled", "barge_in"]) {
+        if (f in body) cfg[f] = Boolean(body[f]);
+      }
+      if (typeof body.gemini_api_key === "string" && body.gemini_api_key.trim()) cfg.gemini_api_key = body.gemini_api_key.trim();
+      normalizeModels();
+      saveCfg();
+      return { ok: true, config: safeConfig() };
+    }
+    if (head === "clear-chat") {
+      Chat.clear();
+      return { ok: true };
+    }
+    if (head === "window") return { ok: true };
+    if (head === "remote-info") return { ok: true, enabled: false, active: false, urls: [], qr_svg: "" };
+    return { ok: false, error: `Unknown endpoint /api/${sub}`, _status: 404 };
+  }
+
+  // -------------------------------------------------------------------
+  // Backend detection + fetch shim
+  // -------------------------------------------------------------------
+  let modePromise = null;
+  function detectMode() {
+    if (modePromise) return modePromise;
+    modePromise = (async () => {
+      const n = native();
+      if (n) return n.mode() === "pc" ? "remote" : "local";
+      if (FORCE_LOCAL) return "local";
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 2500);
+      try {
+        const r = await realFetch("/api/state", { cache: "no-store", signal: ctl.signal });
+        if ((r.headers.get("content-type") || "").includes("json")) return "remote"; // real LEO server (even if locked)
+      } catch (_) {
+      } finally {
+        clearTimeout(timer);
+      }
+      return "local";
+    })();
+    modePromise.then((m) => {
+      if (m === "local") {
+        document.body.classList.add("standalone", "remote");
+        const hint = document.querySelector("#apiKeyHint");
+        if (hint && !hint.textContent.includes("Saved")) hint.textContent = "(stored only on this phone)";
+      }
+    });
+    return modePromise;
+  }
+
+  window.fetch = async function (input, init) {
+    let url;
+    try {
+      url = new URL(typeof input === "string" ? input : input.url, location.href);
+    } catch (_) {
+      return realFetch(input, init);
+    }
+    const idx = url.pathname.indexOf("/api/");
+    if (url.origin !== location.origin || idx === -1) return realFetch(input, init);
+    if ((await detectMode()) === "remote") return realFetch(input, init);
+    const method = ((init && init.method) || (typeof input !== "string" && input.method) || "GET").toUpperCase();
+    let body = {};
+    try {
+      if (init && init.body) body = JSON.parse(init.body);
+    } catch (_) {}
+    try {
+      const out = await route(method, url.pathname.slice(idx + 5), body);
+      const status = out && out._status ? out._status : 200;
+      if (out && out._status) delete out._status;
+      return jsonResponse(out, status);
+    } catch (e) {
+      return jsonResponse({ ok: false, error: String(e && e.message || e) }, 500);
+    }
   };
 
-  // Expose helpers for app.js
   window.LeoStandalone = {
-    isLocal: true,
-    onEvent: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
-    speak: (text) => TTS.speak(text),
-    stopSpeaking: () => TTS.stop(),
-    getConfig: safeConfig,
+    isLocal: async () => (await detectMode()) === "local",
+    subscribe: (fn) => listeners.add(fn),
+    speak: (audioUrl) => TTS.speak(decodeURIComponent(String(audioUrl).slice("leo-tts:".length))),
+    stopSpeak: () => TTS.stop(),
+    exportData: () => JSON.stringify({ cfg: Object.assign({}, cfg, { gemini_api_key: "" }), db }),
   };
+
+  // Start the reminder loop once the page knows which mode it is in.
+  detectMode().then((m) => {
+    if (m === "local") {
+      Reminders.sync();
+      Reminders.tick();
+    }
+  });
 })();
