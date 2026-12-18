@@ -810,7 +810,6 @@ ${reminders}${codingNote}`;
 
   async function runGroq(userText, coding, key) {
     let model = groqModel(coding);
-    const defaultModel = coding ? GROQ_CODING_MODEL : GROQ_CHAT_MODEL;
     const messages = [{ role: "system", content: systemInstruction(coding, "groq") }];
     for (const m of Chat.recent(11).slice(0, -1)) {
       messages.push({ role: m.role === "user" ? "user" : "assistant", content: m.content });
@@ -823,7 +822,7 @@ ${reminders}${codingNote}`;
     const tools_used = [];
     let finalText = "";
     let useTools = true;
-    let retriedModel = false;
+    const tried = new Set();
 
     for (let step = 0; step < 8; step++) {
       emit({ type: "state", state: "thinking", detail: `Using ${model} (Groq)...` });
@@ -843,11 +842,20 @@ ${reminders}${codingNote}`;
           step--;
           continue;
         }
-        if (!retriedModel && model !== defaultModel && /decommission|model_not_found|does not exist|not found/i.test(e.message)) {
-          retriedModel = true;
-          model = defaultModel;
-          step--;
-          continue;
+        // Model retired / not enabled for this key: ask Groq which models this key can use and switch.
+        if (tried.size < 3 && (e.status === 404 || /decommission|model_not_found|does not exist|do not have access|not found/i.test(e.message))) {
+          tried.add(model);
+          const avail = (await listGroqModels(key)).filter((m) => !tried.has(m));
+          const pref = coding ? /70b|120b|versatile|large/i : /instant|8b|20b|small|mini/i;
+          const next = avail.find((m) => pref.test(m)) || avail[0];
+          if (next) {
+            model = next;
+            if (coding) cfg.coding_model_name = next; else cfg.model_name = next;
+            saveCfg();
+            emit({ type: "notice", message: `Model switched to ${next} (previous one is not available for this key).` });
+            step--;
+            continue;
+          }
         }
         return { ok: false, needs_api_key: false, reply: friendlyError(e), tools_used };
       }
