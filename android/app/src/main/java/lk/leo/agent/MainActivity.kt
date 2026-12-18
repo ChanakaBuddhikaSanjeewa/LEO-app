@@ -324,7 +324,7 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- native speech
-    private fun js(code: String) = ui.post { webView.evaluateJavascript(code, null) }
+    private fun js(code: String): Boolean = ui.post { webView.evaluateJavascript(code, null) }
 
     private fun muteBeep(on: Boolean) {
         if (beepMuted == on) return
@@ -347,7 +347,7 @@ class MainActivity : Activity() {
         if (text.isNotBlank()) js("__leoSR.result(${JSONObject.quote(text)}, $final)")
     }
 
-    private val listener = object : RecognitionListener {
+    private val listener: RecognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) { js("window.__leoSR && __leoSR.status('listening')") }
         override fun onBeginningOfSpeech() { js("window.__leoSR && __leoSR.status('speech')") }
         override fun onRmsChanged(rmsdB: Float) {}
@@ -414,7 +414,7 @@ class MainActivity : Activity() {
         } catch (_: Exception) {}
     }
 
-    private fun startListening(lang: String) = runOnUiThread {
+    private fun startListening(lang: String): Unit = runOnUiThread {
         lastLang = lang
         holdLang = null
         val useLang = langOverride ?: lang
@@ -469,7 +469,7 @@ class MainActivity : Activity() {
         ui.postDelayed({ val l = holdLang; if (l != null && !ttsSpeaking) startListening(l) }, 500)
     }
 
-    private fun stopListening(cancel: Boolean) = runOnUiThread {
+    private fun stopListening(cancel: Boolean): Unit = runOnUiThread {
         val wasHeld = holdLang != null
         holdLang = null
         listening = false
@@ -610,7 +610,7 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- screen sharing (MediaProjection)
-    private fun startShare(cb: Int) = runOnUiThread {
+    private fun startShare(cb: Int): Unit = runOnUiThread {
         if (ScreenShare.active) { resolveCb(cb, JSONObject().put("ok", true)); return@runOnUiThread }
         pendingShareCb = cb
         ScreenShare.onChange = { on ->
@@ -626,7 +626,7 @@ class MainActivity : Activity() {
         startActivityForResult(mgr.createScreenCaptureIntent(), REQ_PROJECTION)
     }
 
-    private fun stopShare() = runOnUiThread {
+    private fun stopShare(): Unit = runOnUiThread {
         ScreenShare.stop()
         stopService(Intent(this, ScreenCaptureService::class.java))
     }
@@ -660,7 +660,7 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- wake word ("Leo") foreground service
-    private fun applyListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean) = runOnUiThread {
+    private fun applyListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean): Unit = runOnUiThread {
         bargeIn = barge
         val want = handsFree && wake
         if (want == wakeMode) return@runOnUiThread
@@ -686,7 +686,7 @@ class MainActivity : Activity() {
         js("window.__leoTTS && __leoTTS.done($ok)")
     }
 
-    private val ttsListener = object : UtteranceProgressListener() {
+    private val ttsListener: UtteranceProgressListener = object : UtteranceProgressListener() {
         override fun onStart(utteranceId: String?) { ttsSpeaking = true }
         override fun onDone(utteranceId: String?) { ttsEnded(true) }
         @Deprecated("Deprecated in Java")
@@ -712,7 +712,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun speak(text: String, langTag: String) = runOnUiThread {
+    private fun speak(text: String, langTag: String): Unit = runOnUiThread {
         withTts {
             val engine = tts
             if (engine != null) {
@@ -734,7 +734,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun stopSpeaking() = runOnUiThread {
+    private fun stopSpeaking(): Unit = runOnUiThread {
         try { tts?.stop() } catch (_: Exception) {}
         ttsSpeaking = false
         resumeHeldListening()
