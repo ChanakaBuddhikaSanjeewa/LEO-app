@@ -424,6 +424,32 @@
   // -------------------------------------------------------------------
   // Gemini agent (port of leo_core/agent.py for the phone)
   // -------------------------------------------------------------------
+  // Promise wrapper for LeoNative methods that answer later through window.__leoCb (Android app only).
+  const cbWait = {};
+  let cbSeq = 0;
+  window.__leoCb = {
+    resolve(id, json) {
+      const f = cbWait[id];
+      if (!f) return;
+      delete cbWait[id];
+      let v;
+      try { v = JSON.parse(json); } catch (e) { v = { ok: false, error: String(e) }; }
+      f(v);
+    },
+  };
+  function nativeCall(name, ...args) {
+    return new Promise((resolve) => {
+      const n = native();
+      if (!n || typeof n[name] !== "function") return resolve({ ok: false, error: "Not available in this app." });
+      const id = ++cbSeq;
+      cbWait[id] = resolve;
+      setTimeout(() => {
+        if (cbWait[id]) { delete cbWait[id]; resolve({ ok: false, error: "Timed out." }); }
+      }, 120000);
+      try { n[name](...args, id); } catch (e) { delete cbWait[id]; resolve({ ok: false, error: String(e && e.message || e) }); }
+    });
+  }
+
   const S = (type, description, extra) => Object.assign({ type, description }, extra || {});
   const obj = (properties, required) => ({ type: "OBJECT", properties, required: required || [] });
   const TOOL_DECLS = [
@@ -484,10 +510,20 @@
     },
     {
       name: "play_youtube",
-      description: "Open YouTube search results for a song or video on this phone (opens the YouTube app if installed).",
+      description: "Find the best matching YouTube video for a song or video and start playing it on this phone (opens the YouTube app and plays it; falls back to search results).",
       parameters: obj({ query: S("STRING", "Song, artist, or video search query.") }, ["query"]),
     },
   ];
+
+  const SCREEN_DECL = {
+    name: "look_at_screen",
+    description:
+      "Look at the phone screen (needs the user to allow screen sharing) and describe or answer questions about what is displayed. " +
+      "By default LEO steps aside for a few seconds so the screenshot shows the OTHER app the user has open; set delay_seconds to 0 to capture LEO's own screen immediately.",
+    parameters: obj({ delay_seconds: S("INTEGER", "Seconds to wait before capturing (default 5, 0-20).") }),
+  };
+  const toolDecls = () => (native() && typeof native().captureScreen === "function" ? TOOL_DECLS.concat([SCREEN_DECL]) : TOOL_DECLS);
+  let pendingImages = []; // base64 JPEGs produced by tools during the current turn
 
   async function openExternal(url) {
     if (!/^https?:\/\//i.test(url)) throw new Error("Only http(s) links can be opened.");
@@ -515,8 +551,34 @@
       return out;
     },
     open_url: async (a) => openExternal(String(a.url || "")),
-    play_youtube: async (a) =>
-      openExternal("https://www.youtube.com/results?search_query=" + encodeURIComponent(String(a.query || ""))),
+    play_youtube: async (a) => {
+      const q = String(a.query || "").trim();
+      if (!q) return { ok: false, error: "Empty search query." };
+      const n = native();
+      if (n && typeof n.playYoutube === "function") {
+        const r = await nativeCall("playYoutube", q);
+        if (r && r.ok) {
+          // found the top video and started it in YouTube (or, if LEO is in the background, posted a tap-to-play notification)
+          if (r.mode === "video") r.note = `Now playing${r.title ? ": " + r.title : ""}. Do not tell the user to tap anything.`;
+          return r;
+        }
+        if (r && r.error && /background/i.test(r.error)) return r; // Android blocked it: report that honestly
+      }
+      const r = await openExternal("https://www.youtube.com/results?search_query=" + encodeURIComponent(q));
+      return Object.assign(r, { mode: "search", note: "Opened YouTube search results; the user must tap a video." });
+    },
+    look_at_screen: async (a) => {
+      const n = native();
+      if (!n || typeof n.captureScreen !== "function") return { ok: false, error: "Screen capture only works in the Android app." };
+      const delay = a.delay_seconds === undefined || a.delay_seconds === null ? 5 : clamp(a.delay_seconds, 0, 20);
+      if (!n.screenActive()) {
+        const st = await nativeCall("startScreenShare");
+        if (!st.ok) return { ok: false, error: "The user did not allow screen sharing." };
+      }
+      const r = await nativeCall("captureScreen", Math.round(delay * 1000));
+      if (!r.ok) return { ok: false, error: r.error || "Screen capture failed." };
+      return { ok: true, note: `Screenshot attached (captured after ${delay}s).`, _image: r.image };
+    },
   };
 
   function systemInstruction(coding, provider) {
@@ -547,7 +609,7 @@ LANGUAGE & VOICE STYLE:
 
 YOUR SUPERPOWERS & RULES:
 1. **Knowledge & help**: answer questions, explain, translate, plan, write, and help with code as an expert senior developer. ${provider === "groq" ? "You have no internet search in this mode: for very recent events say you may not know." : "Use Google Search for anything current (news, prices, weather, scores, recent facts) when that tool is available."}
-2. **Phone actions**: open websites (open_url), search/play YouTube (play_youtube), check the phone (get_device_status).
+2. **Phone actions**: open websites (open_url), play a song/video directly on YouTube (play_youtube), check the phone (get_device_status).${native() && typeof native().captureScreen === "function" ? "\n   - You can SEE the phone screen with look_at_screen (the user must allow screen sharing). Use it whenever they ask what is on their screen / in another app. Tell them in one short sentence that you are about to look, then describe what you see." : ""}
 3. **Long-term memory & reminders**:
    - Whenever ${user} shares personal details, preferences, goals, birthdays, projects, habits, or says "remember this" / "mathaka thiyaaganna", IMMEDIATELY call remember_fact.
    - When asked about past facts, check recall_memories if it is not already in the memory list below.
@@ -721,6 +783,10 @@ ${reminders}${codingNote}`;
     } catch (err) {
       result = { ok: false, error: String((err && err.message) || err) };
     }
+    if (result && typeof result === "object" && result._image) {
+      pendingImages.push(result._image);
+      delete result._image; // the picture goes to the model as an image, not as text
+    }
     if (result && typeof result === "object" && !Array.isArray(result) && result.ok === undefined && result.status === undefined) result.ok = true;
     tools_used.push({ name, args, result });
     emit({ type: "tool_result", name, result });
@@ -733,6 +799,7 @@ ${reminders}${codingNote}`;
     if (!/^gemini-/i.test(model)) model = DEFAULT_MODELS[0];
     const contents = buildContents(userText);
     const tools_used = [];
+    pendingImages = [];
     let finalText = "";
     let useSearch = searchComboOk();
     let triedFallbackModel = false;
@@ -742,7 +809,7 @@ ${reminders}${codingNote}`;
       const body = {
         systemInstruction: { parts: [{ text: systemInstruction(coding, "gemini") }] },
         contents,
-        tools: useSearch ? [{ functionDeclarations: TOOL_DECLS }, { googleSearch: {} }] : [{ functionDeclarations: TOOL_DECLS }],
+        tools: useSearch ? [{ functionDeclarations: toolDecls() }, { googleSearch: {} }] : [{ functionDeclarations: toolDecls() }],
         generationConfig: { temperature: coding ? 0.4 : 0.7 },
       };
       let data;
@@ -790,6 +857,10 @@ ${reminders}${codingNote}`;
         responses.push({ functionResponse: { name: p.functionCall.name, response: { result } } });
       }
       contents.push({ role: "user", parts: responses });
+      if (pendingImages.length) {
+        const imgParts = pendingImages.splice(0).map((data) => ({ inlineData: { mimeType: "image/jpeg", data } }));
+        contents.push({ role: "user", parts: [{ text: "Here is the screenshot of the user's phone screen, captured just now:" }, ...imgParts] });
+      }
     }
     return { ok: true, reply: finalText, tools_used, model };
   }
@@ -801,6 +872,22 @@ ${reminders}${codingNote}`;
       : o && typeof o === "object"
       ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, k === "type" && typeof v === "string" ? v.toLowerCase() : lowerTypes(v)]))
       : o;
+
+  let visionModelCache = "";
+  async function groqVisionModel(key) {
+    if (visionModelCache) return visionModelCache;
+    let ids = [];
+    try {
+      const d = await groqPost("/models", null, key, "GET");
+      ids = (d.data || []).filter((m) => m.active !== false).map((m) => m.id);
+    } catch (_) {}
+    const pick =
+      ids.find((m) => /llama-4-scout/i.test(m)) ||
+      ids.find((m) => /llama-4-maverick/i.test(m)) ||
+      ids.find((m) => /vision|-vl\b/i.test(m));
+    visionModelCache = pick || "";
+    return visionModelCache;
+  }
 
   function groqModel(coding) {
     const want = coding ? cfg.coding_model_name : cfg.model_name;
@@ -815,11 +902,12 @@ ${reminders}${codingNote}`;
       messages.push({ role: m.role === "user" ? "user" : "assistant", content: m.content });
     }
     messages.push({ role: "user", content: userText });
-    const tools = TOOL_DECLS.map((d) => ({
+    const tools = toolDecls().map((d) => ({
       type: "function",
       function: { name: d.name, description: d.description, parameters: lowerTypes(d.parameters) },
     }));
     const tools_used = [];
+    pendingImages = [];
     let finalText = "";
     let useTools = true;
     const tried = new Set();
@@ -874,6 +962,22 @@ ${reminders}${codingNote}`;
         const result = await execTool(name, args, tools_used);
         messages.push({ role: "tool", tool_call_id: c.id, content: JSON.stringify(result) });
       }
+      if (pendingImages.length) {
+        // Text-only Llama models cannot see pictures: switch to a Groq vision model for the rest of this turn.
+        const vm = await groqVisionModel(key);
+        if (!vm) {
+          return {
+            ok: false,
+            needs_api_key: false,
+            reply: "API Error: no Groq vision model is available for this key, so I cannot read screenshots. Use a Gemini (AIza...) key for screen questions.",
+            tools_used,
+          };
+        }
+        model = vm;
+        const content = [{ type: "text", text: "Here is the screenshot of the user's phone screen, captured just now:" }];
+        for (const data of pendingImages.splice(0)) content.push({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + data } });
+        messages.push({ role: "user", content });
+      }
     }
     return { ok: true, reply: finalText, tools_used, model };
   }
@@ -894,6 +998,7 @@ ${reminders}${codingNote}`;
     const reply = out.reply || "හරි Sir, මම වැඩේ complete කළා.";
     Chat.add("assistant", reply, out.tools_used);
     quickMemoryCapture(userText, key, out.model); // runs in the background
+    if (document.hidden) Notify.show("LEO", reply.replace(/```[\s\S]*?```/g, " [code] ").slice(0, 180), false);
     return { ok: true, reply, tools_used: out.tools_used, model: out.model };
   }
 

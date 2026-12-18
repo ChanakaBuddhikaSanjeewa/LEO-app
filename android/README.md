@@ -24,6 +24,12 @@ Open the app -> Settings opens by itself -> enter your name and the Gemini API k
 (https://aistudio.google.com/apikey) -> Save. Tap **Hands-free** and talk.
 For Sinhala voice replies install the Sinhala voice in Android: Settings -> System -> Languages -> Text-to-speech (Google).
 
+## Voice, wake word, YouTube, screen sharing (v2.1)
+- **YouTube**: "play <song>" finds the top video and starts it in the YouTube app (search results only if that fails).
+- **Hands-free** shows speech-recognizer problems on screen. If the phone has no Sinhala recognizer it falls back to English by itself.
+- **Wake word**: Settings -> tick *Wake word* -> Save. LEO then keeps listening (screen on, app open) and answers only after "Leo" / "ලියෝ". While she is speaking only "Leo ..." or "stop" can interrupt her.
+- **Share screen** button: Android asks for permission (a "LEO can see your screen" notification stays while it is on). Ask "what is on my screen?": LEO steps aside for ~5 s, takes a screenshot of the app you opened and answers with a vision model (Gemini key, or a Groq Llama-4 vision model). Tap the notification to come back.
+
 ## Limits
 - Hands-free listens only while the app is open (screen on).
 - On-phone LEO cannot control the PC (use PC mode for that) and needs internet for Gemini.

@@ -842,3 +842,9 @@ body.remote .local-only { display: none !important; }
 
 /* On-device mode (no PC): hide PC-only settings */
 body.standalone .pc-only { display: none !important; }
+
+.pill-btn.hidden { display: none; }
+.pill-btn.active { border-color: var(--emerald); color: var(--emerald); }
+
+/* On-device mode: Settings (API key, models, wake word) must stay reachable */
+body.standalone #btnSettings.local-only { display: inline-flex !important; }

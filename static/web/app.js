@@ -95,7 +95,29 @@ const hf = {
   pyRunning: false,
   lastErr: "",
   errCount: 0,
+  paused: false, // Android app is in the background (and the wake-word service is off)
+  wantOn: null, // hands-free start waiting for the microphone permission dialog
+  idle: 0,
+  softErr: 0,
 };
+
+const nativeApp = () => (window.LeoNative && typeof window.LeoNative.hasMicPermission === "function" ? window.LeoNative : null);
+const micGranted = () => {
+  const n = nativeApp();
+  try { return !n || n.hasMicPermission(); } catch (_) { return true; }
+};
+// Tell the Android app whether hands-free / the "Leo" wake word are on (it runs the foreground service + echo guard).
+function syncNativeListenMode() {
+  const n = window.LeoNative;
+  if (n && typeof n.setListenMode === "function") {
+    try { n.setListenMode(Boolean(hf.on), Boolean(state.config.wake_word_enabled), state.config.barge_in !== false); } catch (_) {}
+  }
+}
+function hfLog(msg) {
+  console.log("[LEO] " + msg);
+  (window.__leoLog = window.__leoLog || []).push(new Date().toISOString().slice(11, 19) + " " + msg);
+  if (window.__leoLog.length > 80) window.__leoLog.shift();
+}
 
 // -------------------------------------------------------------------
 // Holographic HUD Canvas (Rotating Rings + Emitter Base + Waveform)
@@ -400,6 +422,15 @@ async function playAudioUrl(url) {
     state.ttsActive = true;
     hf.speakStart = Date.now();
     setAgentState("speaking", "SPEAKING");
+    // Watchdog: if the phone's TTS engine never reports "done", don't stay in "speaking" forever
+    // (in that state the hands-free mic would ignore everything you say).
+    clearTimeout(state.ttsWatch);
+    const spoken = decodeURIComponent(url.slice("leo-tts:".length));
+    state.ttsWatch = setTimeout(() => {
+      if (!state.ttsActive) return;
+      hfLog("TTS watchdog: voice never finished, resetting");
+      stopSpeaking();
+    }, 15000 + spoken.length * 110);
     window.LeoStandalone.speak(url).then(() => {
       if (!state.ttsActive) return; // stopped or replaced
       state.ttsActive = false;
@@ -423,6 +454,7 @@ async function playAudioUrl(url) {
 }
 
 function onSpeechEnded() {
+  clearTimeout(state.ttsWatch);
   hf.ignoreUntil = Date.now() + 900; // ignore the room echo tail of her own voice
   setAgentState("idle", "STANDBY");
   setPose("idle");
@@ -430,6 +462,7 @@ function onSpeechEnded() {
 audioEl.addEventListener("ended", onSpeechEnded);
 
 function stopSpeaking() {
+  clearTimeout(state.ttsWatch);
   audioEl.pause();
   audioEl.currentTime = 0;
   if (state.ttsActive) {
@@ -471,7 +504,7 @@ async function fetchState() {
   } else if (!state.greeted) {
     state.greeted = true;
     triggerGreeting();
-    if (state.config.auto_listen && !hf.on) setTimeout(() => toggleHandsFree(true, false), 600);
+    if ((state.config.auto_listen || state.config.wake_word_enabled) && !hf.on) setTimeout(() => toggleHandsFree(true, false), 600);
   }
 }
 
@@ -514,15 +547,19 @@ async function sendMessage(textOverride = null) {
   btnSend.disabled = true;
 
   try {
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text,
-        coding_mode: state.codingMode,
-        speak: state.voiceEnabled,
+    const res = await Promise.race([
+      fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          coding_mode: state.codingMode,
+          speak: state.voiceEnabled,
+        }),
       }),
-    });
+      // A hung request must not leave LEO stuck in "thinking" (hands-free ignores speech in that state).
+      new Promise((_, rej) => setTimeout(() => rej(new Error("LEO took too long to answer. Try again.")), 120000)),
+    ]);
     const data = await res.json();
 
     if (data.needs_api_key) {
@@ -561,6 +598,11 @@ async function sendMessage(textOverride = null) {
 // -------------------------------------------------------------------
 async function listenOnce() {
   if (state.isListening) return;
+  if (!micGranted()) {
+    captionText.textContent = "Please allow the microphone, then tap Speak again.";
+    try { window.LeoNative.requestMicPermission(); } catch (_) {}
+    return;
+  }
   stopSpeaking();
   state.isListening = true;
   setAgentState("listening", "LISTENING");
@@ -584,15 +626,32 @@ async function listenOnce() {
         }
         captionText.textContent = finalTranscript || interim || "Listening...";
       };
-      rec.onerror = async () => {
+      let failed = false;
+      rec.onerror = async (ev) => {
         state.isListening = false;
+        const err = (ev && ev.error) || "";
+        hfLog("listenOnce error: " + err);
+        if (nativeApp()) {
+          // In the Android app there is no PC microphone to fall back to: say what went wrong instead.
+          failed = true;
+          captionText.textContent = {
+            "not-allowed": "Microphone permission is off. Allow it for LEO in Android settings.",
+            "service-not-allowed": "No speech recognizer found. Install or enable the Google app (Speech Recognition & Synthesis).",
+            network: "Can't reach the speech service. Check the internet connection.",
+            "audio-capture": "The microphone is busy or unavailable.",
+            "language-not-supported": "This phone can't recognise that language. Set Language to English in Settings.",
+          }[err] || "Speech recognition failed (" + err + "). Try again.";
+          setAgentState("idle", "STANDBY");
+          return;
+        }
         await fallbackMicListen();
       };
       rec.onend = () => {
         state.isListening = false;
         if (finalTranscript.trim()) {
           sendMessage(finalTranscript.trim());
-        } else {
+        } else if (!failed) {
+          if (nativeApp()) captionText.textContent = "I didn't catch that. Tap Speak and try again.";
           setAgentState("idle", "STANDBY");
         }
       };
@@ -830,6 +889,8 @@ el("settingsForm").addEventListener("submit", async (e) => {
     el("btnVoiceToggle").classList.toggle("active", state.voiceEnabled);
     el("activeModelLabel").textContent = `Model: ${state.codingMode ? state.config.coding_model_name : state.config.model_name}`;
     el("settingsModal").classList.add("hidden");
+    if (state.config.wake_word_enabled && !hf.on) toggleHandsFree(true, false); // wake word = always listening for "Leo"
+    else syncNativeListenMode(); // wake / barge-in switches changed while hands-free is already on
     if (isLocalClient) loadRemoteInfo();
     if (!state.greeted && state.config.has_api_key) {
       state.greeted = true;
@@ -996,7 +1057,7 @@ promptInput.addEventListener("input", () => {
 // -------------------------------------------------------------------
 // Hands-free engine: continuous conversation, wake word, barge-in
 // -------------------------------------------------------------------
-const WAKE_RE = /(?:\b(?:hey|hi|ok|okay)\s+)?\b(?:leo|lio|leyo|liyo|lee\s?o)\b|ලියෝ|ලීයෝ|ලියො/i;
+const WAKE_RE = /(?:\b(?:hey|hi|ok|okay)\s+)?\b(?:leo|leon|lio|lyo|leyo|liyo|lee\s?o)\b|ලියෝ|ලීයෝ|ලියො|ලියෝන්/i;
 const WAKE_RE_G = new RegExp(WAKE_RE.source, "gi");
 const STOP_RE = /^\s*(?:leo[\s,]*)?(?:stop|stop it|stop talking|enough|quiet|shut up|ඇති|නවත්තන්න|නවත්වන්න|හරි ඇති)\s*[.!]?\s*$/i;
 const END_RE = /\b(?:end session|stop listening|goodbye|good bye|bye bye|bye leo)\b|සැසිය අවසන්|ඇහුම්කන් දෙන්න එපා|ගුඩ් බයි/i;
@@ -1098,6 +1159,8 @@ function onHeard(txt, isFinal) {
   if (st === "speaking") {
     if (state.config.barge_in === false) return; // mic ignored while LEO talks
     if (Date.now() - hf.speakStart < 1200) return; // recognizer lag at start of speech
+    // Wake-word mode: while LEO talks only "Leo ..." / "stop" may interrupt her (her own voice never does).
+    if (state.config.wake_word_enabled && !STOP_RE.test(txt) && !WAKE_RE.test(txt)) return;
     const words = txt.split(/\s+/).filter(Boolean).length;
     if (STOP_RE.test(txt) || words >= 3) {
       stopSpeaking(); // barge-in: she goes quiet and listens
@@ -1117,7 +1180,8 @@ function startBrowserRec() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR || !hf.on) return false;
   const rec = new SR();
-  rec.lang = state.config.preferred_language === "en" ? "en-US" : "si-LK";
+  const prefLang = state.config.preferred_language === "en" ? "en-US" : "si-LK";
+  rec.lang = state.config.wake_word_enabled && !hfActive() ? "en-US" : prefLang; // standby only needs to catch "Leo"
   rec.continuous = true;
   rec.interimResults = true;
   rec.maxAlternatives = 1;
@@ -1126,6 +1190,9 @@ function startBrowserRec() {
 
   rec.onresult = (ev) => {
     hf.errCount = 0;
+    hf.softErr = 0;
+    hf.idle = 0;
+    hf.lastErr = "";
     for (let i = ev.resultIndex; i < ev.results.length; i++) {
       const txt = (ev.results[i][0].transcript || "").trim();
       if (txt) onHeard(txt, ev.results[i].isFinal);
@@ -1133,6 +1200,24 @@ function startBrowserRec() {
   };
   rec.onerror = (ev) => {
     hf.lastErr = ev.error || "";
+    console.log("[LEO] speech recognizer error:", hf.lastErr);
+    if (hf.lastErr === "language-not-supported") {
+      hf.errCount++;
+      captionText.textContent = "This phone's speech recognizer doesn't support that language. Set Language to English in Settings, or install Sinhala in the Google app.";
+      if (hf.errCount >= 3) hfFatal(hf.lastErr);
+      return;
+    }
+    if (["busy", "server", "aborted"].includes(hf.lastErr)) {
+      hf.softErr = (hf.softErr || 0) + 1;
+      if (hf.softErr === 6) captionText.textContent = `Speech recognizer keeps failing (${hf.lastErr}). Check that the Google app is installed and the microphone is allowed.`;
+      return;
+    }
+    if (hf.lastErr === "no-speech") {
+      hf.idle = (hf.idle || 0) + 1;
+      if (hf.idle === 12 && !state.config.wake_word_enabled && state.agentState === "listening") {
+        captionText.textContent = "I'm listening but can't hear speech. Speak closer to the mic, or check the Google speech app.";
+      }
+    }
     if (["not-allowed", "service-not-allowed", "network", "audio-capture"].includes(hf.lastErr)) {
       hf.errCount++;
       if (hf.lastErr === "network" && hf.errCount < 3) return; // transient: onend will retry
@@ -1141,8 +1226,11 @@ function startBrowserRec() {
   };
   rec.onend = () => {
     if (hf.rec === rec) hf.rec = null;
+    if (hf.paused) return; // resumed by the "leo-app-resume" event
     if (hf.on && hf.engine === "browser") {
-      hf.restartT = setTimeout(startBrowserRec, hf.lastErr === "no-speech" ? 150 : 350);
+      // Back off while nobody talks (saves battery), restart quickly when speech was heard.
+      const delay = hf.lastErr === "busy" ? 900 : hf.lastErr === "no-speech" ? Math.min(150 + (hf.idle || 0) * 120, 1500) : 350;
+      hf.restartT = setTimeout(startBrowserRec, delay);
     }
   };
   try {
@@ -1168,6 +1256,7 @@ function hfFatal(err) {
     "service-not-allowed": "This browser blocked speech recognition. Use Chrome and the https link.",
     network: "Can't reach the speech service. Check the internet connection.",
     "audio-capture": "No microphone found.",
+    "language-not-supported": "Speech recognition doesn't support this language on this phone. Set Language to English in Settings.",
   }[err] || "Speech recognition stopped.";
   toggleHandsFree(false, false);
   captionText.textContent = why;
@@ -1221,13 +1310,22 @@ async function pyLoop() {
 
 async function toggleHandsFree(on = !hf.on, persist = true) {
   if (on === hf.on) return;
+  if (on && !micGranted()) {
+    // First run: ask for the microphone, then continue automatically (see "leo-mic-granted").
+    hf.wantOn = { persist };
+    captionText.textContent = "Please allow the microphone so I can hear you...";
+    try { window.LeoNative.requestMicPermission(); } catch (_) {}
+    return;
+  }
   hf.on = on;
+  hf.paused = false;
   btnHandsFree.classList.toggle("active", on);
   btnHandsFree.querySelector(".lbl").textContent = on ? "Hands-free: ON" : "Hands-free";
 
   if (on) {
     hf.errCount = 0;
-    hf.activeUntil = Date.now() + ACTIVE_MS;
+    // Auto-started wake-word listening begins in standby (needs "Leo" first); the Hands-free button opens a 60 s window.
+    hf.activeUntil = state.config.wake_word_enabled && persist === false ? 0 : Date.now() + ACTIVE_MS;
     stopSpeaking();
     setupAudioAnalyser(); // unlock audio inside this click
     if (state.audioCtx && state.audioCtx.state === "suspended") state.audioCtx.resume();
@@ -1251,6 +1349,7 @@ async function toggleHandsFree(on = !hf.on, persist = true) {
     stopRec();
     setAgentState("idle", "STANDBY");
   }
+  syncNativeListenMode();
 
   if (persist && isLocalClient) {
     fetch("/api/settings", {
@@ -1318,3 +1417,77 @@ if ("serviceWorker" in navigator && location.protocol === "https:" && !window.Le
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 if (isLocalClient) loadRemoteInfo();
+
+
+// -------------------------------------------------------------------
+// Android app extras: mic permission result, recognizer status, screen sharing button
+// -------------------------------------------------------------------
+window.addEventListener("leo-mic-granted", () => {
+  hfLog("microphone permission granted");
+  if (hf.wantOn) {
+    const w = hf.wantOn;
+    hf.wantOn = null;
+    toggleHandsFree(true, w.persist);
+  } else if ((state.config.wake_word_enabled || state.config.auto_listen) && !hf.on && state.config.has_api_key) {
+    toggleHandsFree(true, false);
+  }
+});
+window.addEventListener("leo-mic-denied", (e) => {
+  hf.wantOn = null;
+  hfLog("microphone permission denied");
+  captionText.textContent =
+    e.detail && e.detail.permanent
+      ? "Microphone is blocked. Allow Microphone for LEO in the Android settings I just opened, then tap Hands-free."
+      : "I need the microphone to hear you. Tap Hands-free and choose Allow.";
+});
+window.addEventListener("leo-sr-status", (e) => {
+  const k = e.detail;
+  if (k === "lang-fallback") {
+    captionText.textContent = "Sinhala recognition isn't available on this phone, so I'm listening in English.";
+  } else if (k === "wake-service-failed") {
+    captionText.textContent = "Couldn't start background listening. LEO will listen only while this screen is open.";
+  } else if (k === "listening" || k === "speech") {
+    hf.heardAt = Date.now();
+  }
+  if (k !== "speech") hfLog("recognizer: " + k);
+});
+// The Android app went to the background (wake-word service off): stop the listen loop; resume when it returns.
+window.addEventListener("leo-app-pause", () => {
+  if (!hf.on) return;
+  try { if (window.LeoNative.wakeServiceRunning()) return; } catch (_) {} // wake word on: keep listening in the background
+  hf.paused = true;
+  clearTimeout(hf.restartT);
+});
+window.addEventListener("leo-app-resume", () => {
+  if (!hf.on || !hf.paused) return;
+  hf.paused = false;
+  if (hf.engine === "browser" && !hf.rec) {
+    stopSpeaking();
+    startBrowserRec();
+  }
+});
+// "Stop" tapped in the wake-word notification: turn hands-free and the wake word off.
+window.addEventListener("leo-wake-stopped", () => {
+  state.config.wake_word_enabled = false;
+  const box = el("cfgWakeWord");
+  if (box) box.checked = false;
+  fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ wake_word_enabled: false }) }).catch(() => {});
+  if (hf.on) toggleHandsFree(false, false);
+  captionText.textContent = "Wake word listening stopped.";
+});
+(function setupScreenButton() {
+  const btn = el("btnScreen");
+  const n = window.LeoNative;
+  if (!btn || !n || typeof n.startScreenShare !== "function") return;
+  btn.classList.remove("hidden");
+  const paint = (on) => {
+    btn.classList.toggle("active", Boolean(on));
+    btn.querySelector(".lbl").textContent = on ? "Sharing screen" : "Share screen";
+  };
+  window.__leoScreen = paint;
+  paint(n.screenActive());
+  btn.addEventListener("click", () => {
+    if (n.screenActive()) n.stopScreenShare();
+    else n.startScreenShare(0);
+  });
+})();
