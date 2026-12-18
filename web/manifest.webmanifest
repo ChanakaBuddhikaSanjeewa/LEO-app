@@ -1,0 +1,16 @@
+{
+  "name": "LEO AI Assistant",
+  "short_name": "LEO",
+  "description": "LEO - Sinhala / English holographic AI assistant",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#040812",
+  "theme_color": "#040812",
+  "icons": [
+    { "src": "assets/leo_pwa_192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "assets/leo_pwa_512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "assets/leo_pwa_512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
