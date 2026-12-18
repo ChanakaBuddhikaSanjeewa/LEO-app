@@ -13,7 +13,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
       # The web UI (web/ + assets/) is copied into the APK by Gradle (task copyLeoWeb).
+      - run: ls
       - run: gradle -p android assembleDebug --no-daemon
+      - name: Check the UI is packed inside the APK
+        run: |
+          ls
+          unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -E "assets/(index.html|web/standalone.js)"
       - uses: actions/upload-artifact@v4
         with:
           name: LEO-apk
