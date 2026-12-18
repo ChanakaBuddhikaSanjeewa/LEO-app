@@ -10,6 +10,11 @@ val copyLeoWeb by tasks.registering(Copy::class) {
     from(File(repoRoot, "web")) { into("web"); exclude("index.html", "manifest.webmanifest") }
     from(File(repoRoot, "assets")) { into("assets"); include("*.png", "*.mp4") }
     from(File(repoRoot, "web")) { include("index.html", "manifest.webmanifest") }
+    doFirst {
+        if (!File(repoRoot, "web/index.html").exists() || !File(repoRoot, "assets").isDirectory) {
+            throw GradleException("LEO UI files not found next to android/ (looked in $repoRoot). Upload the WHOLE leo-ai-agent folder: web/, assets/ and android/ must be siblings.")
+        }
+    }
 }
 
 android {
@@ -33,6 +38,7 @@ android {
     sourceSets.getByName("main").assets.srcDir(leoAssetsDir)
 }
 
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(copyLeoWeb) }
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
     dependsOn(copyLeoWeb)
 }

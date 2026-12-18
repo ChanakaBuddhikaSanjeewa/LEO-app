@@ -187,6 +187,11 @@ class MainActivity : Activity() {
             if (savedUrl.isBlank()) { showSetup("Enter or scan your PC address first."); return }
             webView.loadUrl(savedUrl)
         } else {
+            val have = try { assets.list("")?.toList() ?: emptyList() } catch (e: Exception) { emptyList<String>() }
+            if (!have.contains("index.html")) {
+                showSetup("LEO's screen files are missing inside this APK (found: ${have.joinToString()}). Rebuild the APK from the full leo-ai-agent folder, with web/ and assets/ uploaded too.")
+                return
+            }
             webView.loadUrl("https://$ASSET_HOST/index.html")
         }
     }
