@@ -102,6 +102,13 @@ const hf = {
 };
 
 const nativeApp = () => (window.LeoNative && typeof window.LeoNative.hasMicPermission === "function" ? window.LeoNative : null);
+// Android app: the always-on voice loop (wake word "Leo", chime, STT, brain, TTS) runs in WakeWordService, so it also
+// works with the screen off. The page only starts/stops it and mirrors what it hears and says.
+const svcVoice = () => {
+  const n = window.LeoNative;
+  try { return n && typeof n.voiceStart === "function" && n.mode() !== "pc" ? n : null; } catch (_) { return null; }
+};
+const voiceLang = () => (state.config.preferred_language === "en" ? "en-US" : "si-LK");
 const micGranted = () => {
   const n = nativeApp();
   try { return !n || n.hasMicPermission(); } catch (_) { return true; }
@@ -604,6 +611,13 @@ async function listenOnce() {
     return;
   }
   stopSpeaking();
+  const svc = svcVoice();
+  if (svc) {
+    captionText.textContent = "Listening... say your request.";
+    setAgentState("listening", "LISTENING");
+    try { svc.voiceActivate(voiceLang()); } catch (e) { hfLog("voiceActivate failed: " + e); }
+    return;
+  }
   state.isListening = true;
   setAgentState("listening", "LISTENING");
   captionText.textContent = "Listening... speak in Sinhala or English.";
@@ -957,8 +971,8 @@ async function connectWs() {
 // -------------------------------------------------------------------
 el("btnSend").addEventListener("click", () => sendMessage());
 el("btnMic").addEventListener("click", () => {
-  if (hf.on) toggleHandsFree(false); // mic button turns hands-free off
-  else listenOnce();
+  if (hf.on && !svcVoice()) toggleHandsFree(false); // mic button turns hands-free off
+  else listenOnce(); // (Android app: wakes LEO right now, same as saying "Leo")
 });
 btnHandsFree.addEventListener("click", () => toggleHandsFree());
 el("btnPhone").addEventListener("click", () => {
@@ -1317,12 +1331,30 @@ async function toggleHandsFree(on = !hf.on, persist = true) {
     try { window.LeoNative.requestMicPermission(); } catch (_) {}
     return;
   }
+  const sv = svcVoice();
   hf.on = on;
   hf.paused = false;
   btnHandsFree.classList.toggle("active", on);
   btnHandsFree.querySelector(".lbl").textContent = on ? "Hands-free: ON" : "Hands-free";
 
-  if (on) {
+  if (on && sv) {
+    hf.engine = "service";
+    hf.activeUntil = 0;
+    stopSpeaking();
+    const wake = Boolean(state.config.wake_word_enabled);
+    captionText.textContent = wake
+      ? 'Say "Leo" any time. I keep listening in the background, even with the screen off.'
+      : 'Hands-free is on. Just talk. Say "stop" to pause.';
+    setAgentState("idle");
+    try { sv.voiceStart(wake ? "standby" : "continuous", voiceLang()); } catch (e) { hfLog("voiceStart failed: " + e); }
+    try {
+      // Phones may kill background microphone apps to save battery: ask once to be exempt.
+      if (wake && !localStorage.getItem("leo.batteryAsked")) {
+        localStorage.setItem("leo.batteryAsked", "1");
+        sv.requestBatteryExemption();
+      }
+    } catch (_) {}
+  } else if (on) {
     hf.errCount = 0;
     // Auto-started wake-word listening begins in standby (needs "Leo" first); the Hands-free button opens a 60 s window.
     hf.activeUntil = state.config.wake_word_enabled && persist === false ? 0 : Date.now() + ACTIVE_MS;
@@ -1347,9 +1379,10 @@ async function toggleHandsFree(on = !hf.on, persist = true) {
     }
   } else {
     stopRec();
+    if (sv) { try { sv.voiceStop(); } catch (_) {} }
     setAgentState("idle", "STANDBY");
   }
-  syncNativeListenMode();
+  if (!sv) syncNativeListenMode();
 
   if (persist && isLocalClient) {
     fetch("/api/settings", {
@@ -1468,6 +1501,7 @@ window.addEventListener("leo-app-resume", () => {
 });
 // "Stop" tapped in the wake-word notification: turn hands-free and the wake word off.
 window.addEventListener("leo-wake-stopped", () => {
+  if (!hf.on) { setAgentState("idle", "STANDBY"); return; } // a one-shot mic-button session simply ended
   state.config.wake_word_enabled = false;
   const box = el("cfgWakeWord");
   if (box) box.checked = false;
@@ -1475,6 +1509,40 @@ window.addEventListener("leo-wake-stopped", () => {
   if (hf.on) toggleHandsFree(false, false);
   captionText.textContent = "Wake word listening stopped.";
 });
+// Events from the background voice service (WakeWordService) while this screen is open.
+window.__leoVoice = {
+  state(s, detail) {
+    hfLog("voice service: " + s + (detail ? " - " + detail : ""));
+    if (s === "standby") {
+      hf.activeUntil = 0;
+      if (state.agentState !== "thinking") setAgentState("idle");
+    } else if (s === "active") {
+      hf.activeUntil = Date.now() + ACTIVE_MS;
+      setAgentState("listening", "LISTENING");
+    } else if (s === "thinking") {
+      setAgentState("thinking", "THINKING");
+    } else if (s === "speaking") {
+      hf.speakStart = Date.now();
+      setAgentState("speaking", "SPEAKING");
+    } else if (s === "error" && detail) {
+      captionText.textContent = detail;
+    }
+  },
+  heard(text, final) {
+    captionText.textContent = (final ? "Heard: " : "") + text;
+  },
+  turn(role, text) {
+    appendChatMessage(role === "user" ? "user" : "assistant", text);
+    if (role !== "user") captionText.textContent = text;
+  },
+};
+// Back on screen: pick up turns the background service handled while the UI was asleep.
+window.addEventListener("leo-app-resume", () => {
+  if (!svcVoice()) return;
+  try { window.LeoStandalone.reload(); } catch (_) {}
+  fetchState().catch(() => {});
+});
+
 (function setupScreenButton() {
   const btn = el("btnScreen");
   const n = window.LeoNative;

@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>LEO brain</title>
+<!-- Hidden page used by the Android background voice service. No UI: it only runs LEO's on-device brain. -->
+</head>
+<body>
+<script>window.LEO_HEADLESS = true;</script>
+<script src="standalone.js"></script>
+<script>
+  // Called from Kotlin (LeoBrain): ask(text, id) -> LeoNative.brainReply(id, json)
+  window.LeoBrain = {
+    ask: async function (text, id) {
+      var out = { ok: false, reply: "" };
+      try {
+        var r = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: text, coding_mode: false, speak: false }),
+        });
+        var d = await r.json();
+        out = { ok: d.ok !== false, reply: d.reply || "", needs_api_key: Boolean(d.needs_api_key) };
+      } catch (e) {
+        out = { ok: false, reply: "Error: " + String((e && e.message) || e) };
+      }
+      try { LeoNative.brainReply(id, JSON.stringify(out)); } catch (_) {}
+    },
+  };
+  try { LeoNative.brainReady(); } catch (_) {}
+</script>
+</body>
+</html>

@@ -85,38 +85,12 @@ class MainActivity : Activity() {
     private var listening = false                 // a native recognizer cycle is running
     private var ttsSpeaking = false               // LEO's own voice is playing
     private var bargeIn = true                    // may the user talk over LEO?
-    private var wakeMode = false                  // "Leo" wake word on -> foreground service keeps the mic alive
     private var holdLang: String? = null          // a listen request parked until LEO stops talking
     private var lastPartial = ""                  // newest partial transcript of the current cycle
     private var pendingWebPerm: PermissionRequest? = null
 
     /** Serves the bundled UI for https://appassets.androidx.com/... straight from the APK's assets. */
-    private fun serveAsset(uri: Uri): WebResourceResponse? {
-        if (uri.host != ASSET_HOST) return null
-        var p = (uri.path ?: "").trimStart('/')
-        if (p.isEmpty()) p = "index.html"
-        val ext = p.substringAfterLast('.', "").lowercase()
-        val mime = when (ext) {
-            "html" -> "text/html"
-            "js" -> "text/javascript"
-            "css" -> "text/css"
-            "json", "webmanifest" -> "application/json"
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            "svg" -> "image/svg+xml"
-            "ico" -> "image/x-icon"
-            "mp4" -> "video/mp4"
-            else -> "application/octet-stream"
-        }
-        val textual = mime.startsWith("text/") || mime == "application/json"
-        val headers = mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-cache")
-        return try {
-            WebResourceResponse(mime, if (textual) "utf-8" else null, 200, "OK", headers, assets.open(p))
-        } catch (e: Exception) {
-            android.util.Log.e("LEO", "asset not found: $p", e)
-            WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, java.io.ByteArrayInputStream("not found: $p".toByteArray()))
-        }
-    }
+    private fun serveAsset(uri: Uri): WebResourceResponse? = Assets.serve(this, uri)
 
     private val prefs by lazy { getSharedPreferences("leo", Context.MODE_PRIVATE) }
     private var savedUrl: String
@@ -167,14 +141,13 @@ class MainActivity : Activity() {
         root.addView(setupPanel, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         setContentView(root)
 
-        val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS)
         if (android.os.Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
 
         WakeState.onStopped = {
             ui.post {
-                wakeMode = false
                 js("window.dispatchEvent(new Event('leo-wake-stopped'))")
             }
         }
@@ -426,7 +399,7 @@ class MainActivity : Activity() {
             js("__leoSR.error('service-not-allowed')"); finishListening(); return@runOnUiThread
         }
         // App in the background without the wake-word service: Android would refuse the microphone anyway.
-        if (paused && !wakeMode) {
+        if (paused) {
             js("window.__leoSR && __leoSR.status('paused')"); finishListening(); return@runOnUiThread
         }
         // LEO is talking and barge-in is off: wait (without telling the page) until the voice ends, so
@@ -482,6 +455,16 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val ci = permissions.indexOf(Manifest.permission.READ_CONTACTS)
+        if (ci >= 0) {
+            val granted: Boolean = grantResults.getOrNull(ci) == PackageManager.PERMISSION_GRANTED
+            val pc: Pair<String, Int>? = pendingContact
+            pendingContact = null
+            if (pc != null) {
+                if (granted) Thread { resolveCb(pc.second, Contacts.find(applicationContext, pc.first)) }.start()
+                else resolveCb(pc.second, JSONObject().put("ok", false).put("error", "no_permission").put("message", "The Contacts permission was denied. Allow it in Android settings > Apps > LEO > Permissions."))
+            }
+        }
         val i = permissions.indexOf(Manifest.permission.RECORD_AUDIO)
         if (i < 0) return
         val ok = grantResults.getOrNull(i) == PackageManager.PERMISSION_GRANTED
@@ -504,109 +487,56 @@ class MainActivity : Activity() {
         if (cb != 0) js("window.__leoCb && __leoCb.resolve($cb, ${JSONObject.quote(obj.toString())})")
     }
 
-    // ---------------------------------------------------------------- YouTube: find the top video and play it
-    private fun fetchYoutubeHtml(host: String, q: String): String {
-        val url = URL("https://$host/results?search_query=" + URLEncoder.encode(q, "UTF-8") + "&sp=EgIQAQ%3D%3D") // videos only
-        val c = url.openConnection() as HttpURLConnection
-        c.connectTimeout = 8000
-        c.readTimeout = 8000
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-        c.setRequestProperty("Cookie", "CONSENT=YES+1; SOCS=CAI")
-        return c.inputStream.bufferedReader().use { it.readText() }
-    }
-
-    private fun jsonUnescape(raw: String): String =
-        try { JSONObject("{\"t\":\"$raw\"}").optString("t", raw) } catch (_: Exception) { raw }
-
-    /** Returns (videoId, title) of the first real video result, or null. */
-    private fun findYoutubeVideo(q: String): Pair<String, String>? {
-        for (host in listOf("www.youtube.com", "m.youtube.com")) {
-            val html = try { fetchYoutubeHtml(host, q) } catch (e: Exception) {
-                android.util.Log.w("LEO", "youtube lookup on $host failed", e); continue
-            }
-            // 1) normal result card; 2) any watch link / watch endpoint in the page (layout changes happen)
-            val vid = Regex("\"videoRenderer\":\\{\"videoId\":\"([A-Za-z0-9_-]{11})\"").find(html)?.groupValues?.get(1)
-                ?: Regex("\"watchEndpoint\":\\{\"videoId\":\"([A-Za-z0-9_-]{11})\"").find(html)?.groupValues?.get(1)
-                ?: Regex("/watch\\?v=([A-Za-z0-9_-]{11})").find(html)?.groupValues?.get(1)
-                ?: continue
-            val title = try {
-                val raw = Regex("\"videoId\":\"" + vid + "\".{0,2500}?\"title\":\\{\"runs\":\\[\\{\"text\":\"(.*?)\"\\}").find(html)?.groupValues?.get(1) ?: ""
-                jsonUnescape(raw)
-            } catch (e: Exception) { "" }
-            return Pair(vid, title)
-        }
-        return null
-    }
-
-    private fun youtubeIntentFor(vid: String): Intent =
-        Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$vid")).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-    private fun launchYoutube(vid: String): Boolean {
-        try { startActivity(youtubeIntentFor(vid)); return true } catch (_: Exception) {}
-        return try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$vid")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            true
-        } catch (_: Exception) { false }
-    }
-
-    private fun launchYoutubeSearch(q: String): Boolean {
-        try {
-            startActivity(Intent(Intent.ACTION_SEARCH).setPackage("com.google.android.youtube").putExtra("query", q).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            return true
-        } catch (_: Exception) {}
-        return try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8"))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            true
-        } catch (_: Exception) { false }
-    }
-
-    /**
-     * Android 10+ silently ignores startActivity() from an app that is in the background (e.g. LEO answering
-     * the wake word while another app is open). A notification the user taps is allowed, so post one instead.
-     */
-    private fun notifyTapToPlay(vid: String, title: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(android.app.NotificationChannel("leo_play", "LEO video", android.app.NotificationManager.IMPORTANCE_HIGH))
-        }
-        val pi = android.app.PendingIntent.getActivity(
-            this, 3, youtubeIntentFor(vid), android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-        )
-        val n = androidx.core.app.NotificationCompat.Builder(this, "leo_play")
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("LEO found your video")
-            .setContentText(if (title.isNotBlank()) "Tap to play: $title" else "Tap to play it on YouTube")
-            .setContentIntent(pi).setAutoCancel(true)
-            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
-            .build()
-        nm.notify(4203, n)
-    }
-
+    // ---------------------------------------------------------------- YouTube / contacts / WhatsApp (shared with the background service)
     private fun playYoutubeNative(query: String, cb: Int) {
-        Thread {
-            val res = JSONObject()
-            try {
-                val found = try { findYoutubeVideo(query) } catch (e: Exception) { android.util.Log.w("LEO", "youtube lookup failed", e); null }
-                val background = paused && Build.VERSION.SDK_INT >= 29
-                if (found != null && background) {
-                    notifyTapToPlay(found.first, found.second)
-                    res.put("ok", true).put("mode", "notification").put("video_id", found.first).put("title", found.second)
-                        .put("note", "LEO is in the background, so Android needs one tap: a notification to play the video was posted.")
-                } else if (found != null) {
-                    val ok = launchYoutube(found.first)
-                    res.put("ok", ok).put("mode", "video").put("video_id", found.first).put("title", found.second)
-                } else if (background) {
-                    res.put("ok", false).put("error", "LEO is in the background and Android blocks opening YouTube from there. Open LEO and ask again.")
-                } else {
-                    res.put("ok", launchYoutubeSearch(query)).put("mode", "search")
-                        .put("note", "Could not pick a video automatically; opened YouTube search results instead.")
-                }
-            } catch (e: Exception) {
-                res.put("ok", false).put("error", e.message ?: "YouTube error")
+        Thread { resolveCb(cb, YouTube.play(applicationContext, query)) }.start()
+    }
+
+    private var pendingContact: Pair<String, Int>? = null
+
+    private fun findContactNative(query: String, cb: Int) {
+        if (Contacts.hasPermission(this)) {
+            Thread { resolveCb(cb, Contacts.find(applicationContext, query)) }.start()
+            return
+        }
+        // ask now; the lookup continues in onRequestPermissionsResult
+        runOnUiThread {
+            pendingContact = Pair(query, cb)
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQ_CONTACTS)
+        }
+    }
+
+    private fun sendWhatsappNative(number: String, message: String, cb: Int) {
+        Thread { resolveCb(cb, Contacts.sendWhatsApp(applicationContext, number, message)) }.start()
+    }
+
+    // ---------------------------------------------------------------- always-on voice service
+    private fun startVoiceService(mode: String, lang: String, activate: Boolean) {
+        if (!hasMic()) { requestMic(); return }
+        try {
+            val i: Intent = Intent(this, WakeWordService::class.java)
+                .putExtra(WakeWordService.EXTRA_MODE, mode)
+                .putExtra(WakeWordService.EXTRA_LANG, lang)
+                .putExtra(WakeWordService.EXTRA_ACTIVATE, activate)
+            ContextCompat.startForegroundService(this, i)
+        } catch (e: Exception) {
+            android.util.Log.e("LEO", "voice service start failed", e)
+            js("window.__leoVoice && __leoVoice.state('error', 'Could not start background listening: ' + ${JSONObject.quote(e.message ?: "")})")
+        }
+    }
+
+    private fun stopVoiceService() {
+        try { startService(Intent(this, WakeWordService::class.java).setAction(WakeWordService.ACTION_STOP)) } catch (_: Exception) {}
+    }
+
+    /** Android may stop a background app's microphone service to save battery; ask once to be exempt. */
+    private fun requestBatteryExemption() {
+        try {
+            val pm: android.os.PowerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            resolveCb(cb, res)
-        }.start()
+        } catch (e: Exception) { android.util.Log.w("LEO", "battery exemption dialog", e) }
     }
 
     // ---------------------------------------------------------------- screen sharing (MediaProjection)
@@ -659,26 +589,8 @@ class MainActivity : Activity() {
         return try { ScreenShare.captureBase64() ?: "" } catch (e: Exception) { android.util.Log.e("LEO", "capture", e); "" }
     }
 
-    // ---------------------------------------------------------------- wake word ("Leo") foreground service
-    private fun applyListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean): Unit = runOnUiThread {
-        bargeIn = barge
-        val want = handsFree && wake
-        if (want == wakeMode) return@runOnUiThread
-        if (want) {
-            if (!hasMic()) return@runOnUiThread // the page asks for the permission first
-            try {
-                ContextCompat.startForegroundService(this, Intent(this, WakeWordService::class.java))
-                wakeMode = true
-            } catch (e: Exception) {
-                android.util.Log.e("LEO", "wake service start failed", e)
-                wakeMode = false
-                js("window.__leoSR && __leoSR.status('wake-service-failed')")
-            }
-        } else {
-            wakeMode = false
-            stopService(Intent(this, WakeWordService::class.java))
-        }
-    }
+    // PC mode only: the page still uses this activity's recognizer there, so keep the barge-in switch.
+    private fun applyListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean): Unit = runOnUiThread { bargeIn = barge }
 
     // ---------------------------------------------------------------- native voice output
     private fun ttsEnded(ok: Boolean) {
@@ -767,6 +679,14 @@ class MainActivity : Activity() {
         @JavascriptInterface fun openAppSettings() { runOnUiThread { this@MainActivity.openAppSettings() } }
         @JavascriptInterface fun setListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean) = applyListenMode(handsFree, wake, barge)
         @JavascriptInterface fun wakeServiceRunning(): Boolean = WakeState.running
+        @JavascriptInterface fun voiceStart(mode: String, lang: String) { runOnUiThread { startVoiceService(mode, lang, false) } }
+        @JavascriptInterface fun voiceActivate(lang: String) { runOnUiThread { startVoiceService(WakeWordService.MODE_ONCE, lang, true) } }
+        @JavascriptInterface fun voiceStop() { runOnUiThread { stopVoiceService() } }
+        @JavascriptInterface fun voiceRunning(): Boolean = WakeState.running
+        @JavascriptInterface fun requestBatteryExemption() { runOnUiThread { requestBatteryExemption() } }
+        @JavascriptInterface fun hasContactsPermission(): Boolean = Contacts.hasPermission(this@MainActivity)
+        @JavascriptInterface fun findContact(query: String, cb: Int) = findContactNative(query, cb)
+        @JavascriptInterface fun sendWhatsapp(number: String, message: String, cb: Int) = sendWhatsappNative(number, message, cb)
         @JavascriptInterface fun startListening(lang: String) = this@MainActivity.startListening(lang)
         @JavascriptInterface fun stopListening() = this@MainActivity.stopListening(false)
         @JavascriptInterface fun cancelListening() = this@MainActivity.stopListening(true)
@@ -786,14 +706,17 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         paused = true
-        // With the wake word on, LEO keeps listening (and the page keeps running) behind other apps.
-        if (!wakeMode) { stopListening(true); stopSpeaking(); webView.onPause() }
+        AppState.resumed = false
+        // The always-on voice lives in WakeWordService now, so this screen can pause normally.
+        stopListening(true); stopSpeaking(); webView.onPause()
         js("window.dispatchEvent(new Event('leo-app-pause'))")
     }
 
     override fun onResume() {
         super.onResume()
         paused = false
+        AppState.resumed = true
+        VoiceHub.ui = { code: String -> js(code) }
         webView.onResume()
         js("window.dispatchEvent(new Event('leo-app-resume'))")
     }
@@ -801,7 +724,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         muteBeep(false)
         WakeState.onStopped = null
-        if (wakeMode) { wakeMode = false; stopService(Intent(this, WakeWordService::class.java)) }
+        VoiceHub.ui = null
         recognizer?.destroy(); tts?.shutdown(); webView.destroy(); super.onDestroy()
     }
 
@@ -809,6 +732,7 @@ class MainActivity : Activity() {
         private const val ASSET_HOST = "appassets.androidx.com"
         private const val REQ_PROJECTION = 4242
         private const val REQ_MIC = 1
+        private const val REQ_CONTACTS = 7
 
         /** Gives LEO's web page the same SpeechRecognition API Chrome has, backed by Android's recognizer. */
         private const val SPEECH_POLYFILL = """

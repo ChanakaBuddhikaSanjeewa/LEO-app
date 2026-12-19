@@ -85,6 +85,16 @@
   let db = Object.assign({ memories: [], chat: [], reminders: [], nextId: 1 }, lsGet(DB_KEY) || {});
   const saveCfg = () => lsSet(CFG_KEY, cfg);
   const saveDb = () => lsSet(DB_KEY, db);
+  // The Android app has two WebViews sharing this storage: the visible UI and the background voice "brain".
+  // Re-read before every chat turn so neither overwrites what the other just saved.
+  function reloadFromStorage() {
+    const c = lsGet(CFG_KEY);
+    if (c) cfg = Object.assign({}, DEFAULT_CFG, c);
+    const d = lsGet(DB_KEY);
+    if (d) db = Object.assign({ memories: [], chat: [], reminders: [], nextId: 1 }, d);
+  }
+  const HEADLESS = Boolean(window.LEO_HEADLESS);
+  let turnNo = 0;
   const newId = () => {
     const id = db.nextId++;
     return id;
@@ -294,7 +304,7 @@
       }
     },
   };
-  setInterval(() => Reminders.tick(), 5000);
+  if (!HEADLESS) setInterval(() => Reminders.tick(), 5000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) Reminders.tick();
   });
@@ -522,7 +532,46 @@
       "By default LEO steps aside for a few seconds so the screenshot shows the OTHER app the user has open; set delay_seconds to 0 to capture LEO's own screen immediately.",
     parameters: obj({ delay_seconds: S("INTEGER", "Seconds to wait before capturing (default 5, 0-20).") }),
   };
-  const toolDecls = () => (native() && typeof native().captureScreen === "function" ? TOOL_DECLS.concat([SCREEN_DECL]) : TOOL_DECLS);
+  const CONTACT_DECLS = [
+    {
+      name: "find_contact",
+      description:
+        "Look up a person in the phone's contacts and get their phone number. Works with Sinhala or English names and partial names. " +
+        "NEVER ask the user for a phone number before trying this.",
+      parameters: obj(
+        {
+          name: S("STRING", "Name as the user said it (Sinhala or English), e.g. 'සුදූ' or 'Amma'."),
+          alt_names: S("STRING", "Optional other spellings / transliterations to try, comma-separated (e.g. 'Sudu, Sudhu')."),
+        },
+        ["name"]
+      ),
+    },
+    {
+      name: "send_whatsapp",
+      description:
+        "Send a WhatsApp message to a contact by NAME (the phone number is looked up automatically in the contacts). " +
+        "Two-step safety flow: call it first WITHOUT confirmed to get the recipient, read back 'send <message> to <name>?' to the user in one short sentence and WAIT for their yes. " +
+        "Only after the user says yes, call it again with confirmed=true. WhatsApp opens with the message typed in; the user may need to tap Send.",
+      parameters: obj(
+        {
+          contact_name: S("STRING", "Contact name as the user said it (Sinhala or English)."),
+          alt_names: S("STRING", "Optional other spellings / transliterations, comma-separated."),
+          phone: S("STRING", "Only if the user spoke a number themselves; otherwise leave empty."),
+          message: S("STRING", "The exact message text to send."),
+          confirmed: S("BOOLEAN", "true ONLY after the user explicitly confirmed in their latest message."),
+        },
+        ["message"]
+      ),
+    },
+  ];
+  const toolDecls = () => {
+    const n = native();
+    let t = TOOL_DECLS;
+    if (n && typeof n.captureScreen === "function") t = t.concat([SCREEN_DECL]);
+    if (n && typeof n.findContact === "function") t = t.concat(CONTACT_DECLS);
+    return t;
+  };
+  let waPending = null; // { number, name, turn, at }: a WhatsApp message waiting for the user's "yes"
   let pendingImages = []; // base64 JPEGs produced by tools during the current turn
 
   async function openExternal(url) {
@@ -567,6 +616,53 @@
       const r = await openExternal("https://www.youtube.com/results?search_query=" + encodeURIComponent(q));
       return Object.assign(r, { mode: "search", note: "Opened YouTube search results; the user must tap a video." });
     },
+    find_contact: async (a) => {
+      const n = native();
+      if (!n || typeof n.findContact !== "function") return { ok: false, error: "Contacts only work in the Android app." };
+      const q = [String(a.name || "").trim()].concat(String(a.alt_names || "").split(",")).map((x) => x.trim()).filter(Boolean).join("|");
+      if (!q) return { ok: false, error: "No name given." };
+      const r = await nativeCall("findContact", q);
+      if (!r.ok) return r;
+      if (!r.matches || !r.matches.length) return { ok: false, error: `No contact matches "${a.name}". Try another spelling (alt_names) or ask the user to say it differently.` };
+      return { ok: true, matches: r.matches.slice(0, 5) };
+    },
+    send_whatsapp: async (a) => {
+      const n = native();
+      if (!n || typeof n.sendWhatsapp !== "function") return { ok: false, error: "WhatsApp sending only works in the Android app." };
+      const message = String(a.message || "").trim();
+      if (!message) return { ok: false, error: "The message text is empty." };
+      let number = String(a.phone || "").replace(/[^\d+]/g, "");
+      let name = String(a.contact_name || "").trim();
+      if (!number) {
+        if (!name) return { ok: false, error: "Need contact_name (or phone)." };
+        const q = [name].concat(String(a.alt_names || "").split(",")).map((x) => x.trim()).filter(Boolean).join("|");
+        const r = await nativeCall("findContact", q);
+        if (!r.ok) return r;
+        const m = r.matches || [];
+        if (!m.length) return { ok: false, error: `No contact matches "${name}". Ask the user for another spelling, or the number.` };
+        if (m.length > 1 && m[0].score - m[1].score < 15) {
+          return { ok: false, ambiguous: true, matches: m.slice(0, 4).map((x) => ({ name: x.name, number: x.number })), note: "Several contacts match. Ask the user which one." };
+        }
+        number = m[0].number;
+        name = m[0].name;
+      }
+      // Real confirmation gate: "confirmed" only counts if THIS recipient was proposed in an EARLIER turn.
+      const ok = a.confirmed === true && waPending && waPending.number === number && waPending.turn < turnNo && Date.now() - waPending.at < 5 * 60000;
+      if (!ok) {
+        waPending = { number, name, turn: turnNo, at: Date.now() };
+        return {
+          ok: false,
+          needs_confirmation: true,
+          to: name || number,
+          number,
+          message,
+          note: "NOT sent yet. Ask the user in one short sentence to confirm (send this message to this person?). When they say yes, call send_whatsapp again with the same details and confirmed=true.",
+        };
+      }
+      waPending = null;
+      const r = await nativeCall("sendWhatsapp", number, message);
+      return Object.assign({ to: name || number }, r);
+    },
     look_at_screen: async (a) => {
       const n = native();
       if (!n || typeof n.captureScreen !== "function") return { ok: false, error: "Screen capture only works in the Android app." };
@@ -609,7 +705,7 @@ LANGUAGE & VOICE STYLE:
 
 YOUR SUPERPOWERS & RULES:
 1. **Knowledge & help**: answer questions, explain, translate, plan, write, and help with code as an expert senior developer. ${provider === "groq" ? "You have no internet search in this mode: for very recent events say you may not know." : "Use Google Search for anything current (news, prices, weather, scores, recent facts) when that tool is available."}
-2. **Phone actions**: open websites (open_url), play a song/video directly on YouTube (play_youtube), check the phone (get_device_status).${native() && typeof native().captureScreen === "function" ? "\n   - You can SEE the phone screen with look_at_screen (the user must allow screen sharing). Use it whenever they ask what is on their screen / in another app. Tell them in one short sentence that you are about to look, then describe what you see." : ""}
+2. **Phone actions**: open websites (open_url), play a song/video directly on YouTube (play_youtube), check the phone (get_device_status).${native() && typeof native().findContact === "function" ? "\n   - WhatsApp: to message someone use send_whatsapp with their NAME (Sinhala or English, add alt_names with likely spellings). NEVER ask for a phone number: the contacts are searched automatically. Always get a clear yes from the user before the final send (the tool enforces it), and say honestly that WhatsApp opens with the message ready if the user still has to press Send." : ""}${native() && typeof native().captureScreen === "function" ? "\n   - You can SEE the phone screen with look_at_screen (the user must allow screen sharing). Use it whenever they ask what is on their screen / in another app. Tell them in one short sentence that you are about to look, then describe what you see." : ""}
 3. **Long-term memory & reminders**:
    - Whenever ${user} shares personal details, preferences, goals, birthdays, projects, habits, or says "remember this" / "mathaka thiyaaganna", IMMEDIATELY call remember_fact.
    - When asked about past facts, check recall_memories if it is not already in the memory list below.
@@ -983,6 +1079,8 @@ ${reminders}${codingNote}`;
   }
 
   async function agentChat(userText, coding) {
+    reloadFromStorage();
+    turnNo++;
     const key = cfg.gemini_api_key.trim();
     if (!key) {
       return {
@@ -1202,14 +1300,17 @@ ${reminders}${codingNote}`;
     subscribe: (fn) => listeners.add(fn),
     speak: (audioUrl) => TTS.speak(decodeURIComponent(String(audioUrl).slice("leo-tts:".length))),
     stopSpeak: () => TTS.stop(),
+    reload: reloadFromStorage,
     exportData: () => JSON.stringify({ cfg: Object.assign({}, cfg, { gemini_api_key: "" }), db }),
   };
 
   // Start the reminder loop once the page knows which mode it is in.
   detectMode().then((m) => {
     if (m === "local") {
-      Reminders.sync();
-      Reminders.tick();
+      if (!HEADLESS) {
+        Reminders.sync();
+        Reminders.tick();
+      }
     }
   });
 })();
