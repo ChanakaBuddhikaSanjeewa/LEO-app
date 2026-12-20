@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.ContactsContract
@@ -71,12 +72,33 @@ object Launch {
     fun startOrNotify(ctx: Context, intents: List<Intent>, notifId: Int, title: String, text: String): String {
         if (intents.isEmpty()) return "failed"
         for (i in intents) i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (AppState.resumed) {
+        // Visible app: start directly. Otherwise Android blocks it, EXCEPT for apps that hold "Display over other apps".
+        val overlayOk: Boolean = Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(ctx)
+        if (AppState.resumed || overlayOk) {
             for (i in intents) {
-                try { ctx.startActivity(i); return "started" } catch (_: Exception) { /* try the next one */ }
+                try {
+                    ctx.startActivity(i)
+                    if (!AppState.resumed) safetyNet(ctx, i, notifId, title, text) // in case Android still blocked it
+                    return "started"
+                } catch (_: Exception) { /* try the next one */ }
             }
         }
         return notifyTap(ctx, intents[0], notifId, title, text)
+    }
+
+    /** Quiet tap-to-open notification that disappears by itself: a fallback when a background start is silently blocked. */
+    private fun safetyNet(ctx: Context, intent: Intent, notifId: Int, title: String, text: String) {
+        try {
+            val nm: NotificationManager = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (!nm.areNotificationsEnabled()) return
+            if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("leo_launch_quiet", "LEO opened something", NotificationManager.IMPORTANCE_LOW))
+            val pi: PendingIntent = PendingIntent.getActivity(ctx, notifId + 100, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val b: NotificationCompat.Builder = NotificationCompat.Builder(ctx, "leo_launch_quiet")
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle(title).setContentText(text + " (tap if it did not open)")
+                .setContentIntent(pi).setAutoCancel(true).setTimeoutAfter(15000L)
+            nm.notify(notifId + 100, b.build())
+        } catch (_: Exception) {}
     }
 
     private fun notifyTap(ctx: Context, intent: Intent, notifId: Int, title: String, text: String): String {
@@ -306,5 +328,278 @@ object Contacts {
                 .put("note", "LEO is in the background, so a heads-up notification was posted. Tapping it opens WhatsApp with the message typed in; then press Send.")
             else -> res.put("ok", false).put("error", "Could not open WhatsApp. Is it installed, and are LEO's notifications allowed?")
         }
+    }
+}
+
+
+/** Picks a speech recognizer that is NOT LEO's own stub (LEO's assistant role registers one; using it would break listening). */
+object Speech {
+    fun create(ctx: Context): android.speech.SpeechRecognizer {
+        var pick: android.content.ComponentName? = null
+        try {
+            val cfg: String? = android.provider.Settings.Secure.getString(ctx.contentResolver, "voice_recognition_service")
+            val c: android.content.ComponentName? = if (cfg.isNullOrEmpty()) null else android.content.ComponentName.unflattenFromString(cfg)
+            if (c != null && c.packageName != ctx.packageName) pick = c
+        } catch (_: Exception) {}
+        if (pick == null) {
+            try {
+                @Suppress("DEPRECATION")
+                val list: List<android.content.pm.ResolveInfo> = ctx.packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0)
+                for (ri in list) {
+                    val si: android.content.pm.ServiceInfo = ri.serviceInfo ?: continue
+                    if (si.packageName == ctx.packageName) continue
+                    val c = android.content.ComponentName(si.packageName, si.name)
+                    if (si.packageName == "com.google.android.googlequicksearchbox") { pick = c; break }
+                    if (pick == null) pick = c
+                }
+            } catch (_: Exception) {}
+        }
+        val chosen: android.content.ComponentName? = pick
+        return if (chosen != null) android.speech.SpeechRecognizer.createSpeechRecognizer(ctx, chosen)
+        else android.speech.SpeechRecognizer.createSpeechRecognizer(ctx)
+    }
+}
+
+/** Phone voice-control tools (open apps, calls, flashlight, volume, settings, alarms, timers, notifications, status). */
+object PhoneActions {
+    private fun err(msg: String): JSONObject = JSONObject().put("ok", false).put("error", msg)
+
+    fun run(ctx: Context, name: String, argsJson: String): JSONObject {
+        val a: JSONObject = try { JSONObject(argsJson) } catch (_: Exception) { JSONObject() }
+        return try {
+            when (name) {
+                "open_app" -> openApp(ctx, a.optString("name", ""))
+                "call" -> call(ctx, a.optString("number", ""), a.optString("name", ""))
+                "control" -> control(ctx, a.optString("action", ""), if (a.has("value") && !a.isNull("value")) a.optInt("value", -1) else -1)
+                "set_alarm" -> setAlarm(ctx, a.optInt("hour", -1), a.optInt("minute", 0), a.optString("label", "LEO"))
+                "set_timer" -> setTimer(ctx, a.optInt("seconds", 0), a.optString("label", "LEO"))
+                "notifications" -> LeoNotifications.read(ctx, a.optInt("limit", 8))
+                "device_status" -> deviceStatus(ctx)
+                else -> err("Unknown phone action: $name")
+            }
+        } catch (e: Exception) {
+            err(e.message ?: "Phone action failed")
+        }
+    }
+
+    private fun startResult(how: String, okNote: String, bgNote: String): JSONObject = when (how) {
+        "started" -> JSONObject().put("ok", true).put("note", okNote)
+        "notified" -> JSONObject().put("ok", true).put("mode", "notification").put("note", bgNote)
+        else -> err("Android blocked it. Open LEO once, allow 'Display over other apps' and notifications, then try again.")
+    }
+
+    private const val BG_NOTE: String = "LEO is in the background so Android needs one tap: a notification was posted. Tell the user to tap it."
+
+    // ---- open any app
+    private fun norm(s: String): String = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKC).lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+    private class AppRow(val label: String, val pkg: String)
+
+    @Suppress("DEPRECATION")
+    private fun launchable(ctx: Context): List<AppRow> {
+        val pm: android.content.pm.PackageManager = ctx.packageManager
+        val q: Intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val out: MutableList<AppRow> = mutableListOf()
+        for (ri in pm.queryIntentActivities(q, 0)) {
+            val ai: android.content.pm.ActivityInfo = ri.activityInfo ?: continue
+            out.add(AppRow(ri.loadLabel(pm).toString(), ai.packageName))
+        }
+        return out
+    }
+
+    private val ALIASES: Map<String, String> = mapOf(
+        "whatsapp" to "com.whatsapp", "youtube" to "com.google.android.youtube", "chrome" to "com.android.chrome",
+        "maps" to "com.google.android.apps.maps", "playstore" to "com.android.vending", "gmail" to "com.google.android.gm",
+        "facebook" to "com.facebook.katana", "instagram" to "com.instagram.android", "telegram" to "org.telegram.messenger",
+        "tiktok" to "com.zhiliaoapp.musically", "messenger" to "com.facebook.orca", "spotify" to "com.spotify.music"
+    )
+
+    fun openApp(ctx: Context, wanted: String): JSONObject {
+        val w: String = norm(wanted)
+        if (w.isEmpty()) return err("No app name given.")
+        val pm: android.content.pm.PackageManager = ctx.packageManager
+        var pkg: String? = null
+        var label: String = wanted
+        val alias: String? = ALIASES[w]
+        if (alias != null && Launch.isInstalled(ctx, alias)) pkg = alias
+        if (pkg == null) {
+            var best = 0
+            for (r in launchable(ctx)) {
+                val l: String = norm(r.label)
+                val sc: Int = when {
+                    l == w -> 100
+                    l.startsWith(w) -> 85
+                    l.contains(w) -> 70
+                    w.contains(l) && l.length >= 4 -> 55
+                    else -> 0
+                }
+                if (sc > best) { best = sc; pkg = r.pkg; label = r.label }
+            }
+        }
+        val p: String = pkg ?: return err("I could not find an app called \"$wanted\" on this phone.")
+        val intent: Intent = pm.getLaunchIntentForPackage(p) ?: return err("\"$wanted\" cannot be opened.")
+        val how: String = Launch.startOrNotify(ctx, listOf(intent), 4207, "LEO: open $label", "Tap to open $label")
+        return startResult(how, "Opened $label.", BG_NOTE).put("app", label)
+    }
+
+    // ---- calls
+    fun call(ctx: Context, numberIn: String, name: String): JSONObject {
+        val raw: String = numberIn.trim()
+        val digits: String = raw.filter { it.isDigit() }
+        if (digits.length < 3) return err("That does not look like a phone number.")
+        val dial: String = if (digits.length <= 6) digits else "+" + Contacts.toWhatsAppNumber(null, raw) // 119, 1990 stay as they are
+        val uri: Uri = Uri.fromParts("tel", dial, null)
+        val intents: MutableList<Intent> = mutableListOf()
+        val canCall: Boolean = ctx.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+        if (canCall) intents.add(Intent(Intent.ACTION_CALL, uri))
+        intents.add(Intent(Intent.ACTION_DIAL, uri))
+        val who: String = if (name.isNotBlank()) name else dial
+        val how: String = Launch.startOrNotify(ctx, intents, 4206, "LEO: call $who", "Tap to call $who")
+        val r: JSONObject = startResult(how, if (canCall) "Calling $who now." else "Dialer opened with the number; the user must press the green call button (the Phone permission for LEO is off).", BG_NOTE)
+        return r.put("number", dial)
+    }
+
+    // ---- flashlight / volume / settings
+    private fun torch(ctx: Context, on: Boolean): JSONObject {
+        val cm: android.hardware.camera2.CameraManager = ctx.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+        var id: String? = null
+        for (c in cm.cameraIdList) {
+            val ch: android.hardware.camera2.CameraCharacteristics = cm.getCameraCharacteristics(c)
+            val flash: Boolean? = ch.get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE)
+            val face: Int? = ch.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING)
+            if (flash == true && face == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK) { id = c; break }
+            if (flash == true && id == null) id = c
+        }
+        val cam: String = id ?: return err("This phone has no flashlight.")
+        cm.setTorchMode(cam, on)
+        return JSONObject().put("ok", true).put("note", if (on) "Flashlight is on." else "Flashlight is off.")
+    }
+
+    private fun volume(ctx: Context, action: String, value: Int): JSONObject {
+        val am: AudioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val max: Int = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val cur: Int = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val step: Int = maxOf(1, Math.round(max * 0.15f))
+        val target: Int = when (action) {
+            "volume_up" -> minOf(max, cur + step)
+            "volume_down" -> maxOf(0, cur - step)
+            "volume_max" -> max
+            "volume_mute" -> 0
+            else -> Math.round(value.coerceIn(0, 100) / 100f * max)
+        }
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+        return JSONObject().put("ok", true).put("volume_percent", Math.round(target * 100f / max)).put("note", "Media volume is now ${Math.round(target * 100f / max)}%.")
+    }
+
+    private fun settingsScreen(ctx: Context, intent: Intent, what: String, note: String): JSONObject {
+        val how: String = Launch.startOrNotify(ctx, listOf(intent), 4208, "LEO: $what", "Tap to open $what")
+        return startResult(how, note, BG_NOTE)
+    }
+
+    fun control(ctx: Context, action: String, value: Int): JSONObject {
+        return when (action) {
+            "flashlight_on" -> torch(ctx, true)
+            "flashlight_off" -> torch(ctx, false)
+            "volume_up", "volume_down", "volume_max", "volume_mute", "volume_set" -> {
+                if (action == "volume_set" && value < 0) err("volume_set needs a value from 0 to 100.") else volume(ctx, action, value)
+            }
+            "wifi_settings" -> {
+                val i: Intent = if (Build.VERSION.SDK_INT >= 29) Intent(android.provider.Settings.Panel.ACTION_INTERNET_CONNECTIVITY) else Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
+                settingsScreen(ctx, i, "Wi-Fi settings", "Wi-Fi panel opened. Android does not let apps switch Wi-Fi on or off by themselves; the user taps the switch.")
+            }
+            "bluetooth_settings" -> settingsScreen(ctx, Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS), "Bluetooth settings", "Bluetooth settings opened.")
+            "airplane_settings" -> settingsScreen(ctx, Intent(android.provider.Settings.ACTION_AIRPLANE_MODE_SETTINGS), "Airplane mode settings", "Airplane mode settings opened.")
+            "location_settings" -> settingsScreen(ctx, Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS), "Location settings", "Location settings opened.")
+            "battery_settings" -> settingsScreen(ctx, Intent(android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS), "Battery settings", "Battery saver settings opened.")
+            "open_settings" -> settingsScreen(ctx, Intent(android.provider.Settings.ACTION_SETTINGS), "Settings", "Settings opened.")
+            "go_home" -> settingsScreen(ctx, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), "Home screen", "Went to the home screen.")
+            else -> err("Unknown control action: $action")
+        }
+    }
+
+    // ---- alarms / timers (the phone's own clock app)
+    fun setAlarm(ctx: Context, hour: Int, minute: Int, label: String): JSONObject {
+        if (hour !in 0..23 || minute !in 0..59) return err("Alarm time must be hour 0-23 and minute 0-59.")
+        val i: Intent = Intent(android.provider.AlarmClock.ACTION_SET_ALARM)
+            .putExtra(android.provider.AlarmClock.EXTRA_HOUR, hour)
+            .putExtra(android.provider.AlarmClock.EXTRA_MINUTES, minute)
+            .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label)
+            .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
+        val how: String = Launch.startOrNotify(ctx, listOf(i), 4209, "LEO: alarm ready", "Tap to set the alarm for %02d:%02d".format(hour, minute))
+        return startResult(how, "Alarm set for %02d:%02d.".format(hour, minute), BG_NOTE)
+    }
+
+    fun setTimer(ctx: Context, seconds: Int, label: String): JSONObject {
+        if (seconds < 1 || seconds > 86400) return err("Timer must be between 1 second and 24 hours.")
+        val i: Intent = Intent(android.provider.AlarmClock.ACTION_SET_TIMER)
+            .putExtra(android.provider.AlarmClock.EXTRA_LENGTH, seconds)
+            .putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, label)
+            .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true)
+        val how: String = Launch.startOrNotify(ctx, listOf(i), 4210, "LEO: timer ready", "Tap to start the timer")
+        return startResult(how, "Timer started for $seconds seconds.", BG_NOTE)
+    }
+
+    // ---- battery / status
+    fun deviceStatus(ctx: Context): JSONObject {
+        val res = JSONObject().put("ok", true)
+        try {
+            val b: Intent? = ctx.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (b != null) {
+                val level: Int = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+                val scale: Int = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                val st: Int = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+                if (level >= 0 && scale > 0) res.put("battery_percent", Math.round(level * 100f / scale))
+                res.put("charging", st == android.os.BatteryManager.BATTERY_STATUS_CHARGING || st == android.os.BatteryManager.BATTERY_STATUS_FULL)
+            }
+        } catch (_: Exception) {}
+        try {
+            val am: AudioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val max: Int = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            res.put("media_volume_percent", Math.round(am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / maxOf(1, max)))
+        } catch (_: Exception) {}
+        try {
+            val wm: android.net.wifi.WifiManager = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager
+            res.put("wifi_on", wm.isWifiEnabled)
+        } catch (_: Exception) {}
+        res.put("notification_access", LeoNotifications.enabled(ctx))
+        res.put("contacts_permission", Contacts.hasPermission(ctx))
+        res.put("call_permission", ctx.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED)
+        res.put("display_over_apps", Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(ctx))
+        return res
+    }
+}
+
+/** Reads the notifications currently on the phone (the user must enable "Notification access" for LEO once). */
+object LeoNotifications {
+    fun enabled(ctx: Context): Boolean =
+        androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
+
+    fun read(ctx: Context, limit: Int): JSONObject {
+        val res = JSONObject()
+        if (!enabled(ctx)) {
+            Launch.startOrNotify(ctx, listOf(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)), 4211, "LEO needs notification access", "Tap, then switch LEO on")
+            return res.put("ok", false).put("error", "notification_access_off")
+                .put("note", "Tell the user in one short sentence: turn on Notification access for LEO in the screen that just opened, then ask again.")
+        }
+        val svc: LeoNotificationListener? = LeoNotificationListener.instance
+        if (svc == null) {
+            try { android.service.notification.NotificationListenerService.requestRebind(android.content.ComponentName(ctx, LeoNotificationListener::class.java)) } catch (_: Exception) {}
+            return res.put("ok", false).put("error", "Notification access is starting; ask again in a few seconds.")
+        }
+        val out = JSONArray()
+        val pm: PackageManager = ctx.packageManager
+        val list: List<android.service.notification.StatusBarNotification> = try { svc.activeNotifications?.toList() ?: emptyList() } catch (_: Exception) { emptyList() }
+        val sorted: List<android.service.notification.StatusBarNotification> = list
+            .filter { it.packageName != ctx.packageName && !it.isOngoing && (it.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) == 0 }
+            .sortedByDescending { it.postTime }
+        for (n in sorted.take(limit.coerceIn(1, 15))) {
+            val ex: android.os.Bundle = n.notification.extras
+            val title: String = ex.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString() ?: ""
+            val text: String = ex.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString() ?: ""
+            if (title.isBlank() && text.isBlank()) continue
+            val app: String = try { pm.getApplicationLabel(pm.getApplicationInfo(n.packageName, 0)).toString() } catch (_: Exception) { n.packageName.substringAfterLast('.') }
+            out.put(JSONObject().put("app", app).put("title", title.take(80)).put("text", text.take(160)))
+        }
+        return res.put("ok", true).put("count", out.length()).put("notifications", out)
     }
 }

@@ -305,6 +305,8 @@
     },
   };
   if (!HEADLESS) setInterval(() => Reminders.tick(), 5000);
+  // First run in the Android app: walk through the one-time phone permissions (contacts, calls, overlay, assistant...).
+  if (!HEADLESS) setTimeout(() => { try { const n = native(); if (n && typeof n.runPhoneSetup === "function") n.runPhoneSetup(false); } catch (_) {} }, 6000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) Reminders.tick();
   });
@@ -564,14 +566,81 @@
       ),
     },
   ];
+  const PHONE_DECLS = [
+    {
+      name: "open_app",
+      description: "Open ANY installed app on this phone by name (WhatsApp, Camera, Settings, Calculator, Gallery, Maps, Facebook, Chrome, Play Store...).",
+      parameters: obj({ name: S("STRING", "App name, preferably in English as it appears on the phone.") }, ["name"]),
+    },
+    {
+      name: "call_contact",
+      description: "Make a phone call: dials a contact by NAME (looked up automatically, Sinhala or English) or a number the user said. NEVER ask for a number before trying the name.",
+      parameters: obj(
+        {
+          name: S("STRING", "Contact name as the user said it."),
+          alt_names: S("STRING", "Optional other spellings, comma-separated."),
+          phone: S("STRING", "Only if the user spoke a number themselves."),
+        },
+        []
+      ),
+    },
+    {
+      name: "phone_control",
+      description:
+        "Control phone settings. action is one of: flashlight_on, flashlight_off, volume_up, volume_down, volume_max, volume_mute, volume_set (value 0-100), " +
+        "wifi_settings, bluetooth_settings, airplane_settings, location_settings, battery_settings, open_settings, go_home.",
+      parameters: obj({ action: S("STRING", "The action name."), value: S("INTEGER", "Only for volume_set: 0-100.") }, ["action"]),
+    },
+    {
+      name: "set_alarm",
+      description: "Set an alarm in the phone's clock app (24-hour time).",
+      parameters: obj({ hour: S("INTEGER", "0-23"), minute: S("INTEGER", "0-59"), label: S("STRING", "Optional label.") }, ["hour"]),
+    },
+    {
+      name: "set_timer",
+      description: "Start a countdown timer in the phone's clock app.",
+      parameters: obj({ seconds: S("INTEGER", "Duration in seconds."), label: S("STRING", "Optional label.") }, ["seconds"]),
+    },
+    {
+      name: "read_notifications",
+      description: "Read the notifications currently on the phone (needs the user to allow notification access once). Summarise them briefly.",
+      parameters: obj({ limit: S("INTEGER", "Max notifications (default 8).") }),
+    },
+  ];
   const toolDecls = () => {
     const n = native();
     let t = TOOL_DECLS;
+    if (n && typeof n.phoneAction === "function") t = t.concat(PHONE_DECLS);
     if (n && typeof n.captureScreen === "function") t = t.concat([SCREEN_DECL]);
     if (n && typeof n.findContact === "function") t = t.concat(CONTACT_DECLS);
     return t;
   };
   let waPending = null; // { number, name, turn, at }: a WhatsApp message waiting for the user's "yes"
+  const YES_RE = /^\s*(yes|yeah|yep|yup|ok|okay|sure|send|send it|go ahead|do it|please do|confirm|confirmed|ow|ou|hari|ඔව්|ඔව|හරි|හරියි|යවන්න|යවපන්|කරන්න)\s*(sir|please|leo|ලියෝ)?[\s.!,]*$/i;
+  const NO_RE = /^\s*(no|nope|nah|don'?t|do not|cancel|stop|never ?mind|epa|එපා|නෑ|නැහැ|එපා එපා|ඕනේ නෑ)\s*(sir|please|leo)?[\s.!,]*$/i;
+  // A plain "yes" / "no" right after LEO asked "send this WhatsApp message?" is handled here, without asking the model:
+  // faster, uses no tokens and cannot be lost by a rate limit.
+  async function waQuickAnswer(text) {
+    const w = waPending;
+    if (!w || Date.now() - w.at > 5 * 60000 || w.turn >= turnNo) return null;
+    const si = cfg.preferred_language !== "en";
+    if (NO_RE.test(text)) {
+      waPending = null;
+      return { ok: true, reply: si ? "හරි, යවන්නේ නෑ." : "Okay, I won't send it.", tools_used: [] };
+    }
+    if (!YES_RE.test(text)) return null;
+    const tools_used = [];
+    const r = await execTool("send_whatsapp", { contact_name: w.name, phone: w.number, message: w.message, confirmed: true }, tools_used);
+    let reply;
+    if (r && r.ok) {
+      reply = r.mode === "notification"
+        ? si ? "WhatsApp message එක ready. Notification එක tap කරන්න, එතකොට chat එක message එකත් එක්ක open වෙනවා." : "Your WhatsApp message is ready. Tap the notification to open the chat."
+        : si ? `${w.name || "ඒ කෙනාට"} message එක WhatsApp එකේ ready. Send බොත්තම එබුවාම ඉවරයි.` : "WhatsApp is open with your message typed in. Just tap Send.";
+    } else {
+      reply = si ? "සමාවෙන්න, WhatsApp එක open කරන්න බැරි වුණා. LEO app එකේ permissions බලන්න." : "Sorry, I couldn't open WhatsApp. Please check LEO's permissions.";
+    }
+    return { ok: true, reply, tools_used };
+  }
   let pendingImages = []; // base64 JPEGs produced by tools during the current turn
 
   async function openExternal(url) {
@@ -590,6 +659,11 @@
     list_reminders: async (a) => ({ ok: true, reminders: Reminders.list(Boolean(a.include_completed)) }),
     get_device_status: async () => {
       const out = { ok: true, time: nowText(), online: navigator.onLine };
+      const nn = native();
+      if (nn && typeof nn.phoneAction === "function") {
+        const d = await nativeCall("phoneAction", "device_status", "{}");
+        if (d && d.ok) return Object.assign(out, d);
+      }
       try {
         if (navigator.getBattery) {
           const b = await navigator.getBattery();
@@ -629,15 +703,22 @@
     send_whatsapp: async (a) => {
       const n = native();
       if (!n || typeof n.sendWhatsapp !== "function") return { ok: false, error: "WhatsApp sending only works in the Android app." };
-      const message = String(a.message || "").trim();
+      const pend = waPending && Date.now() - waPending.at < 5 * 60000 && waPending.turn < turnNo ? waPending : null;
+      const confirmed = a.confirmed === true;
+      let message = String(a.message || "").trim();
+      if (!message && confirmed && pend) message = pend.message;
       if (!message) return { ok: false, error: "The message text is empty." };
       let number = String(a.phone || "").replace(/[^\d+]/g, "");
       let name = String(a.contact_name || "").trim();
+      if (!number && !name && confirmed && pend) { number = pend.number; name = pend.name; } // "yes" without repeating the recipient
       if (!number) {
         if (!name) return { ok: false, error: "Need contact_name (or phone)." };
         const q = [name].concat(String(a.alt_names || "").split(",")).map((x) => x.trim()).filter(Boolean).join("|");
         const r = await nativeCall("findContact", q);
-        if (!r.ok) return r;
+        if (!r.ok) {
+          if (r.error === "no_permission") return { ok: false, error: "no_permission", note: "Tell the user in one short sentence to open the LEO app once and allow Contacts." };
+          return r;
+        }
         const m = r.matches || [];
         if (!m.length) return { ok: false, error: `No contact matches "${name}". Ask the user for another spelling, or the number.` };
         if (m.length > 1 && m[0].score - m[1].score < 15) {
@@ -645,24 +726,52 @@
         }
         number = m[0].number;
         name = m[0].name;
-      }
+      } else if (number.startsWith("+")) number = number.slice(1);
+      number = number.replace(/\D/g, "");
       // Real confirmation gate: "confirmed" only counts if THIS recipient was proposed in an EARLIER turn.
-      const ok = a.confirmed === true && waPending && waPending.number === number && waPending.turn < turnNo && Date.now() - waPending.at < 5 * 60000;
+      const ok = confirmed && pend && pend.number === number;
       if (!ok) {
-        waPending = { number, name, turn: turnNo, at: Date.now() };
+        waPending = { number, name, message, turn: turnNo, at: Date.now() };
         return {
           ok: false,
           needs_confirmation: true,
           to: name || number,
           number,
           message,
-          note: "NOT sent yet. Ask the user in one short sentence to confirm (send this message to this person?). When they say yes, call send_whatsapp again with the same details and confirmed=true.",
+          note: "NOT sent yet. Ask the user in one short sentence to confirm (send this message to this person?). When they say yes, call send_whatsapp again with confirmed=true.",
         };
       }
       waPending = null;
       const r = await nativeCall("sendWhatsapp", number, message);
       return Object.assign({ to: name || number }, r);
     },
+    open_app: async (a) => nativeCall("phoneAction", "open_app", JSON.stringify({ name: String(a.name || "") })),
+    call_contact: async (a) => {
+      let number = String(a.phone || "").replace(/[^\d+]/g, "");
+      let name = String(a.name || "").trim();
+      if (!number) {
+        if (!name) return { ok: false, error: "Need a name or a number." };
+        const q = [name].concat(String(a.alt_names || "").split(",")).map((x) => x.trim()).filter(Boolean).join("|");
+        const r = await nativeCall("findContact", q);
+        if (!r.ok) {
+          if (r.error === "no_permission") return { ok: false, error: "no_permission", note: "Tell the user in one short sentence to open the LEO app once and allow Contacts." };
+          return r;
+        }
+        const m = r.matches || [];
+        if (!m.length) return { ok: false, error: `No contact matches "${name}". Try another spelling (alt_names).` };
+        if (m.length > 1 && m[0].score - m[1].score < 15) {
+          return { ok: false, ambiguous: true, matches: m.slice(0, 4).map((x) => ({ name: x.name, number: x.number })), note: "Several contacts match. Ask the user which one." };
+        }
+        number = m[0].number;
+        name = m[0].name;
+      }
+      const r = await nativeCall("phoneAction", "call", JSON.stringify({ number, name }));
+      return Object.assign({ to: name || number }, r);
+    },
+    phone_control: async (a) => nativeCall("phoneAction", "control", JSON.stringify({ action: String(a.action || ""), value: a.value })),
+    set_alarm: async (a) => nativeCall("phoneAction", "set_alarm", JSON.stringify({ hour: a.hour, minute: a.minute || 0, label: String(a.label || "LEO") })),
+    set_timer: async (a) => nativeCall("phoneAction", "set_timer", JSON.stringify({ seconds: a.seconds, label: String(a.label || "LEO") })),
+    read_notifications: async (a) => nativeCall("phoneAction", "notifications", JSON.stringify({ limit: a.limit || 8 })),
     look_at_screen: async (a) => {
       const n = native();
       if (!n || typeof n.captureScreen !== "function") return { ok: false, error: "Screen capture only works in the Android app." };
@@ -701,11 +810,12 @@ Running mode: ON-DEVICE (no PC connected).
 
 LANGUAGE & VOICE STYLE:
 - ${langRule}
-- Keep conversational replies concise and natural when read aloud; put code inside markdown code blocks.
+- Keep conversational replies SHORT (1-3 sentences) and natural when read aloud, unless the user asks for detail; put code inside markdown code blocks.
+- Never read out error codes, JSON or technical error text. If a tool fails, say in one short friendly sentence what went wrong.
 
 YOUR SUPERPOWERS & RULES:
 1. **Knowledge & help**: answer questions, explain, translate, plan, write, and help with code as an expert senior developer. ${provider === "groq" ? "You have no internet search in this mode: for very recent events say you may not know." : "Use Google Search for anything current (news, prices, weather, scores, recent facts) when that tool is available."}
-2. **Phone actions**: open websites (open_url), play a song/video directly on YouTube (play_youtube), check the phone (get_device_status).${native() && typeof native().findContact === "function" ? "\n   - WhatsApp: to message someone use send_whatsapp with their NAME (Sinhala or English, add alt_names with likely spellings). NEVER ask for a phone number: the contacts are searched automatically. Always get a clear yes from the user before the final send (the tool enforces it), and say honestly that WhatsApp opens with the message ready if the user still has to press Send." : ""}${native() && typeof native().captureScreen === "function" ? "\n   - You can SEE the phone screen with look_at_screen (the user must allow screen sharing). Use it whenever they ask what is on their screen / in another app. Tell them in one short sentence that you are about to look, then describe what you see." : ""}
+2. **Phone actions**: open websites (open_url), play a song/video directly on YouTube (play_youtube), check the phone (get_device_status).${native() && typeof native().phoneAction === "function" ? "\n   - Phone control: open_app (any installed app), call_contact (phone calls by contact name), phone_control (flashlight, volume, Wi-Fi/Bluetooth settings), set_alarm, set_timer, read_notifications (summarise briefly). Use the tool immediately when asked; do not just describe how to do it." : ""}${native() && typeof native().findContact === "function" ? "\n   - WhatsApp: to message someone use send_whatsapp with their NAME (Sinhala or English, add alt_names with likely spellings). NEVER ask for a phone number: the contacts are searched automatically. Always get a clear yes from the user before the final send (the tool enforces it), and say honestly that WhatsApp opens with the message ready if the user still has to press Send." : ""}${native() && typeof native().captureScreen === "function" ? "\n   - You can SEE the phone screen with look_at_screen (the user must allow screen sharing). Use it whenever they ask what is on their screen / in another app. Tell them in one short sentence that you are about to look, then describe what you see." : ""}
 3. **Long-term memory & reminders**:
    - Whenever ${user} shares personal details, preferences, goals, birthdays, projects, habits, or says "remember this" / "mathaka thiyaaganna", IMMEDIATELY call remember_fact.
    - When asked about past facts, check recall_memories if it is not already in the memory list below.
@@ -713,7 +823,7 @@ YOUR SUPERPOWERS & RULES:
 4. **Honesty about limits**: you are not connected to the Windows PC right now, so you cannot control the PC, its files or its apps. If asked, say that works only when the phone app is linked to the PC (PC mode). Never pretend an action succeeded if a tool failed.
 
 SAVED LONG-TERM MEMORIES ABOUT ${user.toUpperCase()}:
-${Memory.coreContext(25)}
+${Memory.coreContext(provider === "groq" ? 10 : 25)}
 
 ACTIVE REMINDERS:
 ${reminders}${codingNote}`;
@@ -723,9 +833,15 @@ ${reminders}${codingNote}`;
   // Providers: Google Gemini (AIza...) and Groq (gsk_...)
   // ---------------------------------------------------------------
   const GROQ = "https://api.groq.com/openai/v1";
-  const GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
+  // 70B is the best at tool calls and has a bigger free token budget (12k/min) than gpt-oss-120b (8k/min, which caused the 429s).
+  const GROQ_CHAT_MODEL = "llama-3.3-70b-versatile";
+  const GROQ_FAST_MODEL = "llama-3.1-8b-instant";
   const GROQ_CODING_MODEL = "llama-3.3-70b-versatile";
-  const GROQ_DEFAULT_MODELS = [GROQ_CHAT_MODEL, GROQ_CODING_MODEL];
+  // Tried in this order when a model is rate limited (429), too big (413), overloaded (5xx) or missing (404). No waiting.
+  const GROQ_FALLBACKS = [GROQ_CHAT_MODEL, GROQ_FAST_MODEL, "openai/gpt-oss-20b", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b"];
+  const GROQ_DEFAULT_MODELS = [GROQ_CHAT_MODEL, GROQ_FAST_MODEL, "openai/gpt-oss-20b"];
+  // Saved by older versions after an automatic model switch; too slow / too small a token budget for voice chat.
+  const GROQ_AVOID = /gpt-oss-120b/i;
   const PROVIDER_NAME = { gemini: "Gemini", groq: "Groq" };
 
   // The key decides the provider. A gsk_ key is NEVER sent to Google, an AIza key is never sent to Groq.
@@ -839,6 +955,27 @@ ${reminders}${codingNote}`;
     return `API Error (${status}): ${msg}\n[${where}${e && e.model ? ", model " + e.model : ""}]`;
   }
 
+  // What LEO may SAY out loud when something fails: one short friendly sentence, never the raw API error.
+  function softSpoken(userText, why) {
+    const si = cfg.preferred_language === "si" || /[\u0D80-\u0DFF]/.test(String(userText || ""));
+    if (why === "rate") {
+      return si ? "සමාවෙන්න, දැන් ටිකක් busy. තත්පර කීපයකින් ආයෙත් කියන්න." : "Sorry, I'm a bit busy right now. Please ask me again in a few seconds.";
+    }
+    return si ? "සමාවෙන්න, දැන් පොඩි ප්‍රශ්නයක්. ටිකකින් ආයෙත් try කරන්න." : "Sorry, I'm having a little trouble right now. Please try again in a moment.";
+  }
+  const shortErr = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n - 1).trimEnd() + "\u2026" : s; };
+  // Per-model cool-down after a 429, so the next request skips it instead of failing again.
+  const cooling = {};
+  function coolDown(model, e) {
+    let ms = 20000;
+    const m = /try again in\s+([\d.]+)\s*(ms|s|m)/i.exec(String(e && e.message || ""));
+    if (m) ms = parseFloat(m[1]) * (m[2] === "ms" ? 1 : m[2] === "m" ? 60000 : 1000) + 500;
+    cooling[model] = Date.now() + Math.min(Math.max(ms, 3000), 60000);
+  }
+  const isCooling = (model) => (cooling[model] || 0) > Date.now();
+  const isRetryable = (e) => e && (e.status === 429 || e.status === 413 || e.status === 500 || e.status === 502 || e.status === 503 || e.status === 504 || /rate.?limit|overloaded|capacity|too many requests|request too large/i.test(String(e.message || "")));
+  const clipMsg = (t, n) => { t = String(t == null ? "" : t); return t.length > n ? t.slice(0, n) + "\u2026" : t; };
+
   // When the saved model names belong to the other provider, switch to this provider's defaults.
   function normalizeModels() {
     const key = cfg.gemini_api_key.trim();
@@ -846,8 +983,8 @@ ${reminders}${codingNote}`;
     const groq = providerOf(key) === "groq";
     const isGemini = (m) => /^gemini-/i.test(m || "");
     if (groq) {
-      if (!cfg.model_name || isGemini(cfg.model_name)) cfg.model_name = GROQ_CHAT_MODEL;
-      if (!cfg.coding_model_name || isGemini(cfg.coding_model_name)) cfg.coding_model_name = GROQ_CODING_MODEL;
+      if (!cfg.model_name || isGemini(cfg.model_name) || GROQ_AVOID.test(cfg.model_name)) cfg.model_name = GROQ_CHAT_MODEL;
+      if (!cfg.coding_model_name || isGemini(cfg.coding_model_name) || GROQ_AVOID.test(cfg.coding_model_name)) cfg.coding_model_name = GROQ_CODING_MODEL;
     } else {
       if (!isGemini(cfg.model_name)) cfg.model_name = DEFAULT_CFG.model_name;
       if (!isGemini(cfg.coding_model_name)) cfg.coding_model_name = DEFAULT_CFG.coding_model_name;
@@ -855,13 +992,14 @@ ${reminders}${codingNote}`;
   }
 
   function buildContents(userText) {
-    const hist = Chat.recent(19).slice(0, -1); // current message was just added
+    const hist = Chat.recent(9).slice(0, -1); // current message was just added; short history keeps every request small
     const contents = [];
     for (const m of hist) {
       const role = m.role === "user" ? "user" : "model";
       const last = contents[contents.length - 1];
-      if (last && last.role === role) last.parts[0].text += "\n" + m.content;
-      else contents.push({ role, parts: [{ text: m.content }] });
+      const txt = clipMsg(m.content, 600);
+      if (last && last.role === role) last.parts[0].text += "\n" + txt;
+      else contents.push({ role, parts: [{ text: txt }] });
     }
     while (contents.length && contents[0].role !== "user") contents.shift();
     const last = contents[contents.length - 1];
@@ -899,6 +1037,7 @@ ${reminders}${codingNote}`;
     let finalText = "";
     let useSearch = searchComboOk();
     let triedFallbackModel = false;
+    let rateSwitches = 0;
 
     for (let step = 0; step < 8; step++) {
       emit({ type: "state", state: "thinking", detail: `Using ${model}...` });
@@ -931,7 +1070,13 @@ ${reminders}${codingNote}`;
             continue;
           }
         }
-        return { ok: false, needs_api_key: false, reply: friendlyError(e), tools_used };
+        if ((e.status === 429 || e.status === 503 || e.status === 500) && rateSwitches < 3) {
+          rateSwitches++;
+          const alt = DEFAULT_MODELS.concat(await listModels(key)).find((m) => m !== model && /^gemini-/i.test(m) && !isCooling(m));
+          if (e.status === 429) coolDown(model, e);
+          if (alt) { model = alt; step--; continue; }
+        }
+        return { ok: false, needs_api_key: false, reply: friendlyError(e), spoken: softSpoken(userText, e.status === 429 ? "rate" : ""), tools_used };
       }
 
       const cand = data.candidates && data.candidates[0];
@@ -987,17 +1132,34 @@ ${reminders}${codingNote}`;
 
   function groqModel(coding) {
     const want = coding ? cfg.coding_model_name : cfg.model_name;
-    if (want && !/^gemini-/i.test(want)) return want;
+    if (want && !/^gemini-/i.test(want) && !GROQ_AVOID.test(want)) return want;
+    if (want && GROQ_AVOID.test(want)) { // heal the saved setting once
+      if (coding) cfg.coding_model_name = GROQ_CODING_MODEL; else cfg.model_name = GROQ_CHAT_MODEL;
+      try { saveCfg(); } catch (_) {}
+    }
     return coding ? GROQ_CODING_MODEL : GROQ_CHAT_MODEL;
   }
 
   async function runGroq(userText, coding, key) {
-    let model = groqModel(coding);
-    const messages = [{ role: "system", content: systemInstruction(coding, "groq") }];
-    for (const m of Chat.recent(11).slice(0, -1)) {
-      messages.push({ role: m.role === "user" ? "user" : "assistant", content: m.content });
-    }
-    messages.push({ role: "user", content: userText });
+    // Fallback chain: the chosen model first, then the others. A 429 never makes the user wait: just move on.
+    const chain = [];
+    for (const m of [groqModel(coding)].concat(GROQ_FALLBACKS)) if (m && !chain.includes(m) && !GROQ_AVOID.test(m)) chain.push(m);
+    const dead = new Set(); // models that do not exist / not allowed for this key
+    const pick = (cur) => {
+      const ok = chain.filter((m) => !dead.has(m) && m !== cur);
+      return ok.find((m) => !isCooling(m)) || null;
+    };
+    let model = chain.find((m) => !isCooling(m)) || chain[0];
+    let histN = 7; // messages of history; shrinks when a request is "too large"
+    const build = () => {
+      const msgs = [{ role: "system", content: systemInstruction(coding, "groq") }];
+      for (const m of Chat.recent(histN + 1).slice(0, -1)) {
+        msgs.push({ role: m.role === "user" ? "user" : "assistant", content: clipMsg(m.content, coding ? 1200 : 500) });
+      }
+      msgs.push({ role: "user", content: userText });
+      return msgs;
+    };
+    let messages = build();
     const tools = toolDecls().map((d) => ({
       type: "function",
       function: { name: d.name, description: d.description, parameters: lowerTypes(d.parameters) },
@@ -1006,11 +1168,14 @@ ${reminders}${codingNote}`;
     pendingImages = [];
     let finalText = "";
     let useTools = true;
-    const tried = new Set();
+    let lastErr = null;
+    let sawRate = false;
+    let switches = 0;
 
-    for (let step = 0; step < 8; step++) {
+    for (let step = 0; step < 10; step++) {
       emit({ type: "state", state: "thinking", detail: `Using ${model} (Groq)...` });
-      const body = { model, messages, temperature: coding ? 0.4 : 0.7, max_tokens: 1500 };
+      // Groq counts max_tokens as part of the per-minute budget, so keep it small for spoken answers.
+      const body = { model, messages, temperature: coding ? 0.4 : 0.6, max_tokens: coding ? 1500 : 500 };
       if (useTools) {
         body.tools = tools;
         body.tool_choice = "auto";
@@ -1020,34 +1185,67 @@ ${reminders}${codingNote}`;
         data = await groqPost("/chat/completions", body, key);
       } catch (e) {
         e.model = model;
+        lastErr = e;
         // Llama sometimes emits a malformed tool call: answer without tools instead of failing.
         if (e.status === 400 && useTools && /tool_use_failed|failed_generation|tool call/i.test(e.message + (e.raw || ""))) {
           useTools = false;
           step--;
           continue;
         }
-        // Model retired / not enabled for this key: ask Groq which models this key can use and switch.
-        if (tried.size < 3 && (e.status === 404 || /decommission|model_not_found|does not exist|do not have access|not found/i.test(e.message))) {
-          tried.add(model);
-          const avail = (await listGroqModels(key)).filter((m) => !tried.has(m));
-          const pref = coding ? /70b|120b|versatile|large/i : /instant|8b|20b|small|mini/i;
-          const next = avail.find((m) => pref.test(m)) || avail[0];
-          if (next) {
+        // Model retired / not enabled for this key.
+        if (e.status === 404 || /decommission|model_not_found|does not exist|do not have access|not found/i.test(e.message)) {
+          dead.add(model);
+          const next = pick(model) || (await listGroqModels(key)).find((m) => !dead.has(m) && m !== model && !GROQ_AVOID.test(m));
+          if (next && switches++ < 6) {
+            if (!chain.includes(next)) chain.push(next);
             model = next;
-            if (coding) cfg.coding_model_name = next; else cfg.model_name = next;
-            saveCfg();
-            emit({ type: "notice", message: `Model switched to ${next} (previous one is not available for this key).` });
             step--;
             continue;
           }
         }
-        return { ok: false, needs_api_key: false, reply: friendlyError(e), tools_used };
+        // Rate limit / too big / overloaded: switch to the next model immediately (no waiting).
+        if (isRetryable(e) && switches < 8) {
+          if (e.status === 429 || /rate.?limit/i.test(e.message)) { sawRate = true; coolDown(model, e); }
+          if (e.status === 413 || /request too large/i.test(e.message)) {
+            histN = Math.max(0, histN - 4);
+            if (!tools_used.length) messages = build(); // rebuild with less history (only before any tool ran)
+            useTools = useTools && histN > 0; // last resort: drop the tool list too
+          }
+          const next = pick(model);
+          if (next) {
+            switches++;
+            console.warn(`[LEO] ${model} -> ${e.status}; switching to ${next}`);
+            model = next;
+            step--;
+            continue;
+          }
+          // Everything is cooling down: wait a moment for the soonest one (max 4 s), once.
+          if (sawRate && switches < 8) {
+            const soonest = chain.filter((m) => !dead.has(m)).sort((x, y) => (cooling[x] || 0) - (cooling[y] || 0))[0];
+            const wait = Math.min(4000, Math.max(0, (cooling[soonest] || 0) - Date.now()));
+            if (soonest && wait > 0) {
+              switches = 8; // only once
+              await new Promise((r) => setTimeout(r, wait));
+              model = soonest;
+              step--;
+              continue;
+            }
+          }
+        }
+        const rate = sawRate || e.status === 429;
+        return {
+          ok: false,
+          needs_api_key: false,
+          reply: rate ? `${shortErr(softSpoken(userText, "rate"), 200)}\n\n${friendlyError(e)}` : friendlyError(e),
+          spoken: softSpoken(userText, rate ? "rate" : ""),
+          tools_used,
+        };
       }
       const msg = data.choices && data.choices[0] && data.choices[0].message;
       if (!msg) break;
       const calls = msg.tool_calls || [];
       if (!calls.length) {
-        finalText = (msg.content || "").trim();
+        finalText = (msg.content || "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
         break;
       }
       messages.push({ role: "assistant", content: msg.content || "", tool_calls: calls });
@@ -1056,7 +1254,7 @@ ${reminders}${codingNote}`;
         let args = {};
         try { args = JSON.parse((c.function && c.function.arguments) || "{}") || {}; } catch (_) {}
         const result = await execTool(name, args, tools_used);
-        messages.push({ role: "tool", tool_call_id: c.id, content: JSON.stringify(result) });
+        messages.push({ role: "tool", tool_call_id: c.id, content: clipMsg(JSON.stringify(result), 1500) });
       }
       if (pendingImages.length) {
         // Text-only Llama models cannot see pictures: switch to a Groq vision model for the rest of this turn.
@@ -1066,6 +1264,7 @@ ${reminders}${codingNote}`;
             ok: false,
             needs_api_key: false,
             reply: "API Error: no Groq vision model is available for this key, so I cannot read screenshots. Use a Gemini (AIza...) key for screen questions.",
+            spoken: softSpoken(userText, ""),
             tools_used,
           };
         }
@@ -1091,8 +1290,16 @@ ${reminders}${codingNote}`;
       };
     }
     Chat.add("user", userText);
+    const quick = await waQuickAnswer(userText);
+    if (quick) {
+      Chat.add("assistant", quick.reply, quick.tools_used || []);
+      return quick;
+    }
     const out = providerOf(key) === "groq" ? await runGroq(userText, coding, key) : await runGemini(userText, coding, key);
-    if (!out.ok) return out; // exact error text goes to the chat; the key popup is NOT reopened
+    if (!out.ok) { // exact error text goes to the chat (shown, never spoken); the key popup is NOT reopened
+      if (!out.spoken) out.spoken = softSpoken(userText, "");
+      return out;
+    }
     const reply = out.reply || "හරි Sir, මම වැඩේ complete කළා.";
     Chat.add("assistant", reply, out.tools_used);
     quickMemoryCapture(userText, key, out.model); // runs in the background
@@ -1112,7 +1319,7 @@ ${reminders}${codingNote}`;
         const d = await groqPost(
           "/chat/completions",
           {
-            model: GROQ_CHAT_MODEL,
+            model: GROQ_FAST_MODEL,
             messages: [{ role: "user", content: prompt.replace("Return JSON array of strings (max 2 short facts), or [] if nothing permanent.", 'Return a JSON object {"facts": [up to 2 short strings]} (empty array if nothing permanent).') }],
             response_format: { type: "json_object" },
             temperature: 0.1,
@@ -1187,7 +1394,7 @@ ${reminders}${codingNote}`;
       const speak = body.speak !== undefined ? Boolean(body.speak) : cfg.voice_enabled;
       emit({ type: "state", state: "idle", detail: "Ready" });
       return Object.assign({}, res, {
-        audio_url: speak && res.reply ? ttsUrl(res.reply) : "",
+        audio_url: speak ? (res.ok ? (res.reply ? ttsUrl(res.reply) : "") : res.spoken ? ttsUrl(res.spoken) : "") : "",
         memories: memories(),
         reminders: reminders(),
       });

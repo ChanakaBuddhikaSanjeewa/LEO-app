@@ -469,6 +469,8 @@ function onSpeechEnded() {
 audioEl.addEventListener("ended", onSpeechEnded);
 
 function stopSpeaking() {
+  // Android app: also cut off the background voice service (it owns LEO's real voice)
+  try { const sv = window.LeoNative; if (sv && typeof sv.voiceHush === "function") sv.voiceHush(); } catch (_) {}
   clearTimeout(state.ttsWatch);
   audioEl.pause();
   audioEl.currentTime = 0;
@@ -970,7 +972,16 @@ async function connectWs() {
 // Wire Buttons & Keyboard Shortcuts
 // -------------------------------------------------------------------
 el("btnSend").addEventListener("click", () => sendMessage());
+// Tap LEO (the hologram) while she talks: she stops at once and listens.
+(function () {
+  const stage = document.getElementById("hologramStage");
+  if (!stage) return;
+  stage.addEventListener("click", () => {
+    if (state.agentState === "speaking") { stopSpeaking(); if (svcVoice()) listenOnce(); }
+  });
+})();
 el("btnMic").addEventListener("click", () => {
+  if (state.agentState === "speaking") stopSpeaking(); // tapping the mic while LEO talks = barge-in
   if (hf.on && !svcVoice()) toggleHandsFree(false); // mic button turns hands-free off
   else listenOnce(); // (Android app: wakes LEO right now, same as saying "Leo")
 });

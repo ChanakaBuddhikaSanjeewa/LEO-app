@@ -92,6 +92,10 @@ class LeoBrain(private val ctx: Context) {
             }
         }
 
+        @JavascriptInterface fun phoneAction(name: String, argsJson: String, cb: Int) {
+            Thread { resolveCb(cb, PhoneActions.run(ctx.applicationContext, name, argsJson)) }.start()
+        }
+
         @JavascriptInterface fun notify(title: String, body: String) { /* the service notification already shows replies */ }
 
         @JavascriptInterface fun syncReminders(json: String) { try { Alarms.sync(ctx.applicationContext, json) } catch (e: Exception) { android.util.Log.e("LEO", "sync reminders", e) } }

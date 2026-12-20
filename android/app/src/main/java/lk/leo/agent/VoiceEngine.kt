@@ -62,6 +62,14 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
     private var utt: Int = 0
     private var lastStatus: String = ""
 
+    // barge-in
+    private var bargeMode: Boolean = false
+    private var bargeCycle: Int = 0
+    private var bargeFails: Int = 0
+    private var speakStartedAt: Long = 0L
+    private var spokenWords: Set<String> = emptySet()
+    private var spokenRaw: String = ""
+
     // ------------------------------------------------------------------ control
     fun configure(wake: Boolean, lang: String) {
         wakeRequired = wake
@@ -84,6 +92,7 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
 
     fun stop() {
         running = false
+        bargeMode = false
         token++
         main.removeCallbacksAndMessages(null)
         destroyRecognizer()
@@ -105,8 +114,10 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
         restartListening(450)
     }
 
+    /** Immediately silence LEO (notification "Hush", tap in the app, or a barge-in) and go back to listening. */
     fun stopSpeaking() {
         if (phase != Phase.SPEAKING) return
+        utt++
         try { tts?.stop() } catch (_: Exception) {}
         afterSpeech()
     }
@@ -163,17 +174,11 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
         val my: Int = ++token
         destroyRecognizer()
         lastPartial = ""
-        val r: SpeechRecognizer = SpeechRecognizer.createSpeechRecognizer(ctx)
+        bargeMode = false
+        val r: SpeechRecognizer = Speech.create(ctx)
         r.setRecognitionListener(makeListener(my, lang))
         recognizer = r
-        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
-        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.packageName)
-        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
-        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+        val i: Intent = recognizerIntent(lang)
         phase = Phase.LISTENING
         setStatus(if (active) "active" else "standby", "")
         muteBeep(true)
@@ -187,6 +192,98 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
             return
         }
         armWatchdog(my, 20000L)
+    }
+
+    private fun recognizerIntent(lang: String): Intent {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, ctx.packageName)
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+        return i
+    }
+
+    // ------------------------------------------------------------------ barge-in (talk over LEO)
+    /**
+     * While LEO speaks, a second recognizer keeps listening. The moment the user says something that is NOT just LEO's own
+     * voice coming back through the mic ("stop", "ඇති", "නවත්තන්න", "Leo", or any real sentence), the speech is cut off with
+     * tts.stop() and the SAME recognizer carries on listening, so no words are lost.
+     */
+    private fun startBarge() {
+        if (!running || phase != Phase.SPEAKING || bargeFails >= 6 || !bargeAllowed()) return
+        bargeCycle++
+        // English hears "stop"/"Leo" best; every other round try Sinhala so "ඇති"/"නවත්තන්න" work too.
+        val lang: String = if (!siMissing && prefLang == "si-LK" && bargeCycle % 2 == 0) "si-LK" else "en-US"
+        val my: Int = ++token
+        destroyRecognizer()
+        lastPartial = ""
+        bargeMode = true
+        val r: SpeechRecognizer = Speech.create(ctx)
+        r.setRecognitionListener(makeListener(my, lang))
+        recognizer = r
+        muteBeep(true)
+        try {
+            r.startListening(recognizerIntent(lang))
+        } catch (e: Exception) {
+            android.util.Log.w("LEO", "barge listener failed", e)
+            bargeMode = false
+            bargeFails++
+            muteBeep(false)
+        }
+    }
+
+    private fun bargeAllowed(): Boolean =
+        ctx.getSharedPreferences("leo_voice", Context.MODE_PRIVATE).getBoolean("barge", true)
+
+    private fun restartBargeSoon() {
+        if (phase != Phase.SPEAKING) return
+        bargeFails++
+        val my: Int = token
+        main.postDelayed({ if (running && phase == Phase.SPEAKING && my == token) startBarge() }, 250L)
+    }
+
+    private fun normWord(w: String): String = w.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+    /** true when what the mic heard is mostly LEO's own reply (speaker -> mic echo). */
+    private fun looksLikeEcho(words: List<String>): Boolean {
+        if (words.isEmpty() || spokenWords.isEmpty()) return false
+        var hit = 0
+        for (w in words) if (spokenWords.contains(w)) hit++
+        return hit * 100 >= words.size * 60
+    }
+
+    private fun isBargeTrigger(heard: String): Boolean {
+        val t: String = heard.trim()
+        if (t.isEmpty()) return false
+        if (System.currentTimeMillis() - speakStartedAt < 450L) return false // the first instant is pure echo
+        val words: List<String> = t.split(Regex("\\s+")).map { normWord(it) }.filter { it.isNotEmpty() }
+        if (words.isEmpty()) return false
+        // "stop" / "ඇති" / "නවත්තන්න" ... a short command is always meant for LEO
+        if (words.size <= 3 && STOP_RE.containsMatchIn(t.lowercase(Locale.ROOT))) return true
+        // "Leo ..." (unless LEO itself just said its own name)
+        if (WAKE_RE.containsMatchIn(t) && !WAKE_RE.containsMatchIn(spokenRaw)) return true
+        // anything else counts only if it is not an echo of the reply and is more than a stray word
+        return words.size >= 3 && !looksLikeEcho(words)
+    }
+
+    /** Cut LEO off right now and keep listening with the recognizer that is already running. */
+    private fun interruptSpeech(my: Int, heard: String) {
+        if (phase != Phase.SPEAKING) return
+        utt++ // late onDone / onStop callbacks of the cut-off sentence are ignored
+        try { tts?.stop() } catch (_: Exception) {}
+        abandonFocus()
+        bargeMode = false
+        phase = Phase.LISTENING
+        errorStreak = 0
+        bargeFails = 0
+        if (wakeRequired) activeUntil = System.currentTimeMillis() + ACTIVE_MS
+        setStatus("active", "")
+        lastPartial = heard
+        armWatchdog(my, 15000L)
+        VoiceHub.toUi("window.__leoVoice && __leoVoice.heard(${JSONObject.quote(heard)}, false)")
     }
 
     /** A recognizer that stops calling back (it happens) must not freeze the loop. */
@@ -216,6 +313,10 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
         override fun onPartialResults(partialResults: Bundle?) {
             if (my != token) return
             val t: String = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+            if (bargeMode) {
+                if (phase == Phase.SPEAKING && isBargeTrigger(t)) interruptSpeech(my, t)
+                return
+            }
             if (t.isNotBlank()) {
                 lastPartial = t
                 errorStreak = 0
@@ -228,6 +329,12 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
             if (my != token) return
             val t: String? = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
             val text: String = if (!t.isNullOrBlank()) t else lastPartial
+            if (bargeMode) { // nothing interrupted LEO while it spoke (silence or only its own echo)
+                muteBeep(false)
+                if (phase == Phase.SPEAKING && isBargeTrigger(text)) { interruptSpeech(my, text); bargeMode = false; phase = Phase.IDLE; errorStreak = 0; handleHeard(text) }
+                else restartBargeSoon()
+                return
+            }
             finishCycle()
             errorStreak = 0
             handleHeard(text)
@@ -235,7 +342,14 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
 
         override fun onError(error: Int) {
             if (my != token) return
-            android.util.Log.d("LEO", "speech error $error lang=$lang partial='$lastPartial'")
+            android.util.Log.d("LEO", "speech error $error lang=$lang partial='$lastPartial' barge=$bargeMode")
+            if (bargeMode) {
+                muteBeep(false)
+                if (error == 12 || error == 13) { if (lang == "si-LK") siMissing = true }
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) return
+                restartBargeSoon()
+                return
+            }
             val partial: String = lastPartial
             finishCycle()
             when (error) {
@@ -305,16 +419,31 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
         VoiceHub.toUi("window.__leoVoice && __leoVoice.turn('user', ${JSONObject.quote(cmd)})")
         brain.ask(cmd, 90000L) { res: JSONObject ->
             if (!running) return@ask
-            var reply: String = res.optString("reply", "").trim()
+            val raw: String = res.optString("reply", "").trim()
             val err: String = res.optString("error", "")
+            val ok: Boolean = res.optBoolean("ok", true)
+            val looksLikeError: Boolean = raw.startsWith("API Error") || raw.startsWith("Error:") || raw.contains("[Groq") || raw.contains("[Gemini")
+            val shown: String
+            val spoken: String
             if (res.optBoolean("needs_api_key", false)) {
-                reply = "Please open LEO and add your API key first."
-            } else if (reply.isEmpty() || !res.optBoolean("ok", true)) {
-                reply = if (err == "timeout") "Sorry, that took too long. Please try again." else if (reply.isEmpty()) "Sorry, I could not answer that." else reply
+                shown = "Please open LEO and add your API key first."
+                spoken = shown
+            } else if (!ok || raw.isEmpty() || looksLikeError) {
+                // Errors are only SHOWN (notification / app), never read aloud: LEO says one short friendly sentence.
+                val soft: String = res.optString("spoken", "").trim()
+                spoken = when {
+                    soft.isNotEmpty() -> soft
+                    err == "timeout" -> "Sorry, that took too long. Please try again."
+                    else -> "Sorry, I'm having a little trouble right now. Please try again in a moment."
+                }
+                shown = if (raw.isNotEmpty()) raw else spoken
+            } else {
+                shown = raw
+                spoken = raw
             }
-            VoiceHub.toUi("window.__leoVoice && __leoVoice.turn('assistant', ${JSONObject.quote(reply)})")
-            host.onReply(reply)
-            speak(reply)
+            VoiceHub.toUi("window.__leoVoice && __leoVoice.turn('assistant', ${JSONObject.quote(shown)})")
+            host.onReply(if (shown.length > 300 && spoken != shown) spoken else shown)
+            speak(spoken)
         }
     }
 
@@ -360,7 +489,15 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
     private var pendingTts: ((TextToSpeech) -> Unit)? = null
 
     private val ttsListener: UtteranceProgressListener = object : UtteranceProgressListener() {
-        override fun onStart(utteranceId: String?) {}
+        override fun onStart(utteranceId: String?) {
+            main.post {
+                if (utteranceId == "leo-$utt" && phase == Phase.SPEAKING) {
+                    speakStartedAt = System.currentTimeMillis()
+                    bargeFails = 0
+                    main.postDelayed({ if (running && phase == Phase.SPEAKING && utteranceId == "leo-$utt") startBarge() }, 500L)
+                }
+            }
+        }
         override fun onDone(utteranceId: String?) { main.post { if (utteranceId == "leo-$utt") afterSpeech() } }
         @Deprecated("Deprecated in Java")
         override fun onError(utteranceId: String?) { main.post { if (utteranceId == "leo-$utt") afterSpeech() } }
@@ -372,6 +509,9 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
         if (clean.isEmpty()) { phase = Phase.SPEAKING; afterSpeech(); return }
         phase = Phase.SPEAKING
         setStatus("speaking", reply)
+        spokenRaw = clean
+        spokenWords = clean.split(Regex("\\s+")).map { normWord(it) }.filter { it.isNotEmpty() }.toSet()
+        speakStartedAt = System.currentTimeMillis()
         val id: Int = ++utt
         // watchdog: a TTS engine that never reports "done" must not leave LEO stuck "speaking"
         main.postDelayed({ if (running && phase == Phase.SPEAKING && id == utt) { android.util.Log.w("LEO", "tts watchdog"); try { tts?.stop() } catch (_: Exception) {}; afterSpeech() } }, 15000L + clean.length * 110L)
@@ -394,6 +534,9 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
     private fun afterSpeech() {
         if (phase != Phase.SPEAKING) return
         abandonFocus()
+        bargeMode = false
+        destroyRecognizer()
+        muteBeep(false)
         phase = Phase.IDLE
         // keep the conversation window open so follow-ups need no wake word
         if (wakeRequired) activeUntil = System.currentTimeMillis() + ACTIVE_MS
@@ -448,6 +591,8 @@ class VoiceEngine(private val ctx: Context, private val brain: LeoBrain, private
         private val SINHALA: Regex = Regex("[\\u0D80-\\u0DFF]")
         // "leo" and the ways recognizers mis-hear it (English accent, Sinhala accent, Sinhala script)
         private val WAKE_RE: Regex = Regex("(?:\\b(?:hey|hi|ok|okay)[\\s,]+)?\\b(?:leo|leon|lio|lyo|leyo|liyo|lee[\\s-]?o)\\b|ලියෝ|ලීයෝ|ලියො|ලියෝන්|ලියෝව", RegexOption.IGNORE_CASE)
-        private val END_RE: Regex = Regex("(?:stop|bye|goodbye|thank you|thanks|that's all|that is all|never ?mind|cancel|ස්තූතියි|එච්චරයි|ඇති)[.!\\s]*")
+        private val END_RE: Regex = Regex("(?:stop|bye|goodbye|thank you|thanks|that's all|that is all|never ?mind|cancel|ස්තූතියි|එච්චරයි|ඇති|නවත්තන්න|නවත්වන්න|නවතින්න)[.!\\s]*")
+        // words that cut LEO off while it is talking
+        private val STOP_RE: Regex = Regex("\\b(?:stop|hush|quiet|enough|wait|pause|cancel|shut up|hold on|okay stop)\\b|ඇති|නවත්තන්න|නවත්වන්න|නවතින්න|ඉන්න|නවත්ත|හරි හරි")
     }
 }

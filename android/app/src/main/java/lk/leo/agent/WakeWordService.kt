@@ -44,7 +44,7 @@ class WakeWordService : Service(), VoiceEngine.Host {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action: String? = intent?.action
-        if (action == ACTION_STOP) { shutdown(true); return START_NOT_STICKY }
+        if (action == ACTION_STOP) { AutoStart.setEnabled(this, false); shutdown(true); return START_NOT_STICKY }
         if (action == ACTION_HUSH) { engine?.stopSpeaking(); return START_STICKY }
 
         // Always satisfy startForegroundService() first (Android kills the app if this is late).
@@ -53,7 +53,7 @@ class WakeWordService : Service(), VoiceEngine.Host {
         } catch (e: Exception) {
             // e.g. restarted by the system in the background on Android 14: microphone FGS is not allowed there
             android.util.Log.e("LEO", "cannot start voice service in foreground", e)
-            postStoppedNotice("LEO stopped listening. Open LEO once to turn the wake word back on.")
+            AutoStart.postTapToStart(this) // a notification tap is always allowed to start the microphone
             shutdown(false)
             return START_NOT_STICKY
         }
@@ -69,7 +69,7 @@ class WakeWordService : Service(), VoiceEngine.Host {
         val activate: Boolean = intent?.getBooleanExtra(EXTRA_ACTIVATE, false) ?: false
         val alreadyPersistent: Boolean = engine != null && (mode == MODE_STANDBY || mode == MODE_CONTINUOUS)
         if (!(askedMode == MODE_ONCE && alreadyPersistent)) mode = askedMode // the mic button must not downgrade a running wake-word mode
-        if (mode != MODE_ONCE) prefs.edit().putString("mode", mode).putString("lang", lang).apply()
+        if (mode != MODE_ONCE) prefs.edit().putString("mode", mode).putString("lang", lang).putBoolean("enabled", true).apply()
 
         acquireWakeLock()
         if (engine == null) {

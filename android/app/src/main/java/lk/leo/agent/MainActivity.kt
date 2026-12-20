@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -407,7 +408,7 @@ class MainActivity : Activity() {
         if (ttsSpeaking && !bargeIn) { holdLang = lang; return@runOnUiThread }
         lastPartial = ""
         recognizer?.destroy()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(listener) }
+        recognizer = Speech.create(this).also { it.setRecognitionListener(listener) }
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, useLang)
@@ -455,6 +456,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_SETUP) {
+            ui.postDelayed({ runSetupStep(false) }, 400)
+            return
+        }
         val ci = permissions.indexOf(Manifest.permission.READ_CONTACTS)
         if (ci >= 0) {
             val granted: Boolean = grantResults.getOrNull(ci) == PackageManager.PERMISSION_GRANTED
@@ -508,6 +513,108 @@ class MainActivity : Activity() {
 
     private fun sendWhatsappNative(number: String, message: String, cb: Int) {
         Thread { resolveCb(cb, Contacts.sendWhatsApp(applicationContext, number, message)) }.start()
+    }
+
+    // ---------------------------------------------------------------- one-time phone setup (permissions, assistant role)
+    private val setupPrefs by lazy { getSharedPreferences("leo_setup", Context.MODE_PRIVATE) }
+
+    private fun runPhoneSetupNative(force: Boolean): Unit = runOnUiThread {
+        if (force) setupPrefs.edit().clear().apply()
+        runSetupStep(force)
+    }
+
+    /** Asks for one thing at a time (each at most once on its own) so LEO can work hands-free afterwards. */
+    private fun runSetupStep(force: Boolean) {
+        if (isFinishing || paused) return
+        setupPrefs.edit().putBoolean("pending", false).apply()
+        // 1) runtime permissions: contacts (WhatsApp / calls), phone (calls), notifications (replies, reminders)
+        val wanted: MutableList<String> = mutableListOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)
+        if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing: List<String> = wanted.filter { p: String -> checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty() && !setupPrefs.getBoolean("perm_asked", false)) {
+            setupPrefs.edit().putBoolean("perm_asked", true).apply()
+            requestPermissions(missing.toTypedArray(), REQ_SETUP)
+            return
+        }
+        // 2) display over other apps: lets LEO open WhatsApp / YouTube / the dialer while the screen is off or another app is open
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+            val shown: Boolean = askSetupStep("ask_overlay", "Let LEO open apps for you",
+                "So LEO can open WhatsApp, YouTube and calls by voice while another app is in front, allow \"Display over other apps\" for LEO on the next screen.") {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            }
+            if (shown) return
+        }
+        // 3) do not let Android put LEO's microphone to sleep
+        val pm: android.os.PowerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+            val shown: Boolean = askSetupStep("ask_battery", "Keep LEO awake",
+                "Allow LEO to run without battery limits so \"Leo\" keeps listening with the screen off.") { requestBatteryExemption() }
+            if (shown) return
+        }
+        // 4) default assistant: starts by itself after reboot / unlock, long-press Home or power opens LEO
+        if (!isDefaultAssistant()) {
+            val shown: Boolean = askSetupStep("ask_assistant", "Make LEO your assistant",
+                "Choose LEO as the phone's Digital assistant app. Then LEO starts by itself after the phone restarts or unlocks, like Siri, with no need to open the app.") { askAssistantRole() }
+            if (shown) return
+        }
+        // 5) notifications access (only used when you ask "check my notifications")
+        if (!LeoNotifications.enabled(this)) {
+            askSetupStep("ask_notif", "Read notifications",
+                "Allow Notification access for LEO if you want to ask \"what notifications do I have?\"") {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+        }
+    }
+
+    private fun askSetupStep(key: String, title: String, msg: String, onAllow: () -> Unit): Boolean {
+        if (setupPrefs.getBoolean(key, false)) return false
+        setupPrefs.edit().putBoolean(key, true).apply()
+        val next: Runnable = Runnable { runSetupStep(false) }
+        android.app.AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton("Allow", DialogInterface.OnClickListener { _: DialogInterface, _: Int ->
+                setupPrefs.edit().putBoolean("pending", true).apply()
+                try { onAllow() } catch (e: Exception) { android.util.Log.w("LEO", "setup step failed", e) }
+            })
+            .setNegativeButton("Later", DialogInterface.OnClickListener { _: DialogInterface, _: Int -> ui.postDelayed(next, 200) })
+            .setOnCancelListener(DialogInterface.OnCancelListener { _: DialogInterface -> ui.postDelayed(next, 200) })
+            .show()
+        return true
+    }
+
+    private fun isDefaultAssistant(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val rm: android.app.role.RoleManager? = getSystemService(android.app.role.RoleManager::class.java)
+                rm != null && rm.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)
+            } else {
+                val cur: String? = Settings.Secure.getString(contentResolver, "voice_interaction_service")
+                cur != null && cur.startsWith(packageName)
+            }
+        } catch (_: Exception) { false }
+    }
+
+    private fun askAssistantRole() {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val rm: android.app.role.RoleManager? = getSystemService(android.app.role.RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_ASSISTANT)) {
+                    if (!rm.isRoleHeld(android.app.role.RoleManager.ROLE_ASSISTANT)) {
+                        startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_ASSISTANT), REQ_ROLE)
+                    }
+                    return
+                }
+            }
+            startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+        } catch (e: Exception) {
+            android.util.Log.w("LEO", "assistant role request failed", e)
+            try { startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) } catch (_: Exception) {}
+        }
+    }
+
+    private fun phoneActionNative(name: String, argsJson: String, cb: Int) {
+        Thread { resolveCb(cb, PhoneActions.run(applicationContext, name, argsJson)) }.start()
     }
 
     // ---------------------------------------------------------------- always-on voice service
@@ -590,7 +697,10 @@ class MainActivity : Activity() {
     }
 
     // PC mode only: the page still uses this activity's recognizer there, so keep the barge-in switch.
-    private fun applyListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean): Unit = runOnUiThread { bargeIn = barge }
+    private fun applyListenMode(handsFree: Boolean, wake: Boolean, barge: Boolean): Unit = runOnUiThread {
+        bargeIn = barge
+        getSharedPreferences("leo_voice", Context.MODE_PRIVATE).edit().putBoolean("barge", barge).apply() // the background service reads this too
+    }
 
     // ---------------------------------------------------------------- native voice output
     private fun ttsEnded(ok: Boolean) {
@@ -681,6 +791,13 @@ class MainActivity : Activity() {
         @JavascriptInterface fun wakeServiceRunning(): Boolean = WakeState.running
         @JavascriptInterface fun voiceStart(mode: String, lang: String) { runOnUiThread { startVoiceService(mode, lang, false) } }
         @JavascriptInterface fun voiceActivate(lang: String) { runOnUiThread { startVoiceService(WakeWordService.MODE_ONCE, lang, true) } }
+        @JavascriptInterface fun phoneAction(name: String, argsJson: String, cb: Int) = phoneActionNative(name, argsJson, cb)
+        @JavascriptInterface fun runPhoneSetup(force: Boolean) = runPhoneSetupNative(force)
+        @JavascriptInterface fun isDefaultAssistant(): Boolean = this@MainActivity.isDefaultAssistant()
+        @JavascriptInterface fun openAssistantSettings() { runOnUiThread { askAssistantRole() } }
+        @JavascriptInterface fun voiceHush() {
+            try { startService(Intent(this@MainActivity, WakeWordService::class.java).setAction(WakeWordService.ACTION_HUSH)) } catch (_: Exception) {}
+        }
         @JavascriptInterface fun voiceStop() { runOnUiThread { stopVoiceService() } }
         @JavascriptInterface fun voiceRunning(): Boolean = WakeState.running
         @JavascriptInterface fun requestBatteryExemption() { runOnUiThread { requestBatteryExemption() } }
@@ -719,6 +836,8 @@ class MainActivity : Activity() {
         VoiceHub.ui = { code: String -> js(code) }
         webView.onResume()
         js("window.dispatchEvent(new Event('leo-app-resume'))")
+        AutoStart.tryStart(this, "app-visible") // Siri-style: if "always on" was enabled, bring the listener back whenever LEO is opened
+        if (setupPrefs.getBoolean("pending", false)) ui.postDelayed({ runSetupStep(false) }, 700) // back from a settings screen: next setup step
     }
 
     override fun onDestroy() {
@@ -733,6 +852,8 @@ class MainActivity : Activity() {
         private const val REQ_PROJECTION = 4242
         private const val REQ_MIC = 1
         private const val REQ_CONTACTS = 7
+        private const val REQ_SETUP = 8
+        private const val REQ_ROLE = 9
 
         /** Gives LEO's web page the same SpeechRecognition API Chrome has, backed by Android's recognizer. */
         private const val SPEECH_POLYFILL = """

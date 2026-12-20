@@ -20,9 +20,9 @@
           body: JSON.stringify({ text: text, coding_mode: false, speak: false }),
         });
         var d = await r.json();
-        out = { ok: d.ok !== false, reply: d.reply || "", needs_api_key: Boolean(d.needs_api_key) };
+        out = { ok: d.ok !== false, reply: d.reply || "", spoken: d.spoken || "", needs_api_key: Boolean(d.needs_api_key) };
       } catch (e) {
-        out = { ok: false, reply: "Error: " + String((e && e.message) || e) };
+        out = { ok: false, reply: "Error: " + String((e && e.message) || e), spoken: "" };
       }
       try { LeoNative.brainReply(id, JSON.stringify(out)); } catch (_) {}
     },
